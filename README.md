@@ -6,6 +6,10 @@ BlizzNux installs Blizzard's official Battle.net app on your computer and sets e
 your games just work: World of Warcraft, Hearthstone, Overwatch, Diablo, StarCraft, Heroes of the
 Storm and more. You log in to Battle.net, install your games and play, just like on Windows.
 
+**I maintain BlizzNux on [Link Robins](https://linkrobins.com/BlizzNux/launcher).**
+Please [open issues](https://linkrobins.com/BlizzNux/launcher/issues) and
+[submit pull requests](https://linkrobins.com/BlizzNux/launcher/pulls) there. GitHub mirrors the code and downloads.
+
 ## What it does
 
 - **Installs Battle.net for you.** One click, and the launcher downloads it straight from
@@ -41,42 +45,11 @@ maintainer. Problems that only happen on NixOS can go to them first.
 The games made by Blizzard run. Call of Duty does not, because its anti-cheat does not allow
 Linux. The full list is on the [BlizzNux wiki](https://blizznux.com/wiki).
 
-## Testing a pull request
+## Contributing
 
-Every pull request in this repository gets a test build, published as a GitHub pre-release
-named `dev-pr<number>` (the pull request has a comment with the link). It is rebuilt on each
-push and deleted when the pull request closes. It is not signed, and the launcher's updater
-never offers it.
-
-Download the AppImage from
-`https://github.com/BlizzNux/launcher/releases/download/dev-pr<number>/BlizzNux-dev-pr<number>.AppImage`
-(for example [pull request 32](https://github.com/BlizzNux/launcher/releases/download/dev-pr32/BlizzNux-dev-pr32.AppImage)),
-then right-click → Properties → Permissions → Is executable, and double-click it.
-
-From a terminal:
-
-```
-gh release download dev-pr32 -R BlizzNux/launcher -p '*.AppImage'
-```
-
-## Releases
-
-A stable release is cut automatically every Sunday by a job on the maintainer's server, and
-can be run by hand with `scripts/release.sh`. If no file that ends up in the bundles changed
-since the last `v*` tag (`src-tauri/`, `ui/`, `bin/`, `package.json`, `package-lock.json`), it
-does nothing. Otherwise it opens a `release-v<version>` pull request with the version bump
-(the next patch version), waits for its checks, squash-merges it, builds the signed AppImage,
-deb and rpm plus `latest.json` in the build container, and publishes the release on the merged
-commit. The notes list the pull requests merged since the last tag.
-
-```
-scripts/release.sh --dry-run            # version, notes and a full signed build; publishes nothing
-scripts/release.sh [version] [notes-file]
-```
-
-The updater signing key never leaves the maintainer's machine. From inside a container the
-script translates bind-mount paths for the Docker host automatically
-(`BLIZZNUX_HOST_PATH_MAP=<path here>=<path on host>` overrides it).
+Fork the [launcher on Link Robins](https://linkrobins.com/BlizzNux/launcher), push your changes
+to a branch in your fork, then [open a pull request](https://linkrobins.com/BlizzNux/launcher/pulls)
+against `main`. Include what you changed and how you tested it.
 
 ## Need help?
 
