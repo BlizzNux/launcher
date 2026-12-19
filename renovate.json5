@@ -9,6 +9,14 @@
   ignoreDeps: ['glib', 'gio', 'gtk', 'webkit2gtk', 'soup3'],
 
   packageRules: [
+    // Releases are built on Ubuntu 22.04 on purpose (scripts/build-env/Dockerfile): an
+    // AppImage only loads where glibc is at least as new as the build machine's, so a
+    // newer base would drop older distros. Same for the workflows' runners. Move this
+    // by hand when the oldest supported distro allows it.
+    {
+      matchDepNames: ['ubuntu'],
+      enabled: false,
+    },
     // GitHub Actions minor/patch bumps change CI only, never what ships, so
     // they merge themselves once every check on the PR is green. Majors, the
     // Rust crates and the Tauri group (its CLI builds the release bundles)
