@@ -81,7 +81,7 @@ script translates bind-mount paths for the Docker host automatically
 ## Need help?
 
 Ask on the [BlizzNux forum](https://blizznux.com) or
-[open an issue](https://github.com/BlizzNux/launcher/issues).
+[open an issue](https://linkrobins.com/BlizzNux/launcher/issues).
 
 ---
 
