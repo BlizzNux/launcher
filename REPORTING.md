@@ -194,8 +194,9 @@ the launcher plants in its own cookie store.
    Response `201 {"pair_id": "<public id>", "pair_secret": "<≥32 chars>", "expires_in": 600}`.
    CSRF-exempt (desktop app). Rate-limit 10 per minute per IP. The link endpoints take a body of
    at most 4 KB (`413` above that).
-2. **Cookie.** The launcher writes `bz_pair=<pair_id>; Domain=blizznux.com; Path=/; Secure;
-   HttpOnly; SameSite=None; Max-Age=600` into its own WebKit cookie store, waits until the
+2. **Cookie.** The launcher writes `__Host-bz_pair=<pair_id>; Path=/; Secure; HttpOnly;
+   SameSite=None; Max-Age=600` (host-only: no Domain, so no subdomain of blizznux.com can plant
+   one) into its own WebKit cookie store, removing any `bz_pair` cookie that older launchers left, waits until the
    store has taken it (at most two seconds), then loads the forum's front page,
    `https://blizznux.com/`, in its embedded view. When the user asked to log in (Log in and
    send on a report), the page is `https://blizznux.com/?login=<timestamp>` (milliseconds
@@ -213,8 +214,8 @@ the launcher plants in its own cookie store.
 4. **Approve.** Once `app.session.user` exists (after the forum app has booted, so
    `app.session.csrfToken` is defined), the page calls `POST /api/launcher/link/approve` with
    an empty JSON body and the `X-CSRF-Token` header. The endpoint is browser-only and
-   CSRF-protected and must stay that way; it reads `pair_id` from the `bz_pair` cookie and
-   ignores any body. It approves **automatically** when the pairing is unexpired and unused,
+   CSRF-protected and must stay that way; it reads `pair_id` from the `__Host-bz_pair` cookie
+   (the old `bz_pair` name only while older launchers are around) and ignores any body. It approves **automatically** when the pairing is unexpired and unused,
    binding it to the logged-in user; single use. Responses: `200 {"status": "approved",
    "username": …}` approved; `401 {"error": "not signed in"}` for a guest; `204` signed in but
    no cookie (ordinary visitors see nothing); `404` unknown pair; `410` expired; `409` already

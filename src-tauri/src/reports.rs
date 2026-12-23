@@ -76,7 +76,12 @@ pub async fn link_start(app: AppHandle) -> Result<LinkStart, String> {
     Ok(LinkStart { url: page, expires_in })
 }
 
-const PAIR_COOKIE: &str = "bz_pair";
+/// `__Host-`: only blizznux.com itself can hold this name (Secure, Path=/, no Domain), so no
+/// subdomain can plant a pairing in someone's browser (site issues 19 and 26).
+const PAIR_COOKIE: &str = "__Host-bz_pair";
+/// The name launchers up to this release used; removed whenever the pairing cookie changes, so an
+/// old one never lingers next to the new one.
+const LEGACY_PAIR_COOKIE: &str = "bz_pair";
 
 fn site_host() -> String {
     std::env::var("BLIZZNUX_LINK_PAGE")
@@ -86,8 +91,8 @@ fn site_host() -> String {
         .unwrap_or_else(|| "blizznux.com".into())
 }
 
-/// Put the pairing id in the launcher's own cookie store for the site (HttpOnly, Secure,
-/// SameSite=None so the embedded site sends it). Only this launcher can set it, so the site
+/// Put the pairing id in the launcher's own cookie store for the site (host-only, Path=/, HttpOnly,
+/// Secure, SameSite=None so the embedded site sends it). Only this launcher can set it, so the site
 /// can trust it when a logged-in page asks to approve; a crafted link cannot plant it. The
 /// cookie store works on its own time: the receiver hears once the change has been made (or
 /// hangs up when it could not be).
@@ -106,6 +111,8 @@ fn set_pair_cookie(app: &AppHandle, value: Option<String>) -> Result<std::sync::
             cookie.set_secure(true);
             cookie.set_http_only(true);
             cookie.set_same_site_policy(soup::SameSitePolicy::None);
+            let mut legacy = soup::Cookie::new(LEGACY_PAIR_COOKIE, "", &host, "/", 0);
+            cm.delete_cookie(&mut legacy, None::<&webkit2gtk::gio::Cancellable>, |_| {});
             if max_age == 0 {
                 cm.delete_cookie(&mut cookie, None::<&webkit2gtk::gio::Cancellable>, move |_| { let _ = done.send(()); });
             } else {
