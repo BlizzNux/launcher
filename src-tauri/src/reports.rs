@@ -2651,7 +2651,7 @@ mod tests {
 
     #[test]
     fn the_sites_answer_to_a_report_is_read_by_its_status() {
-        assert!(matches!(answer(201, r#"{"url":"https://blizznux.com/d/1"}"#), Ok(u) if u == "https://blizznux.com/d/1"));
+        assert!(matches!(answer(201, r#"{"url":"https://blizznux.com/news/"}"#), Ok(u) if u == "https://blizznux.com/news/"));
         assert!(matches!(answer(202, r#"{"status":"not tracked"}"#), Ok(u) if u.is_empty()));
         // The Worker asks for no login: a 401 is a plain refusal.
         assert!(matches!(answer(401, ""), Err(SendError::Refused(_))));
