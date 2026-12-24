@@ -18,7 +18,22 @@
     </div>
   </header>
 
-  <iframe id="site" src="about:blank" title="BlizzNux.com" referrerpolicy="no-referrer-when-downgrade"></iframe>
+  <!-- Home: the launcher's own page. The website and the source code open in the browser. -->
+  <main id="home">
+    <img class="home-logo" src="logo.png" alt="">
+    <h1>BlizzNux</h1>
+    <p class="lead">Battle.net and its games on Linux, through Proton, with no Steam needed.</p>
+    <dl class="home-facts">
+      <dt>Battle.net</dt><dd id="home-bnet"></dd>
+      <dt>Prefix</dt><dd id="home-prefix"></dd>
+    </dl>
+    <p id="home-hint" class="muted"></p>
+    <div class="home-links">
+      <button id="open-website" class="link-btn">Website</button>
+      <button id="open-source" class="link-btn">Source code</button>
+    </div>
+    <p class="muted home-note">The website has guides, the compatibility table and the list of known issues. Problems and questions go on the source code site: Settings &gt; Report a problem opens a new issue there.</p>
+  </main>
 
   <!-- Bottom control bar -->
   <div id="bar">
@@ -74,17 +89,13 @@
       </div>
       <pre id="diag" class="diag"></pre>
 
-      <div id="acct-linked" class="hidden">
-        <h2>BlizzNux account</h2>
-        <p>Logged in as <strong id="acct-name"></strong>. To log out, use the menu on BlizzNux.com above; that logs the launcher out as well.</p>
-        <label class="radio"><input type="checkbox" id="cfg-share"> Share verification reports (launches and game sessions, with your setup)</label>
-        <label class="radio"><input type="checkbox" id="cfg-bug-auto"> Send bug reports automatically when a launch fails</label>
-        <label class="radio"><input type="checkbox" id="cfg-reports-auto"> Send the "how did it run?" answer without a preview</label>
-        <p class="muted">Home paths are never sent. Failures are recorded under your account either way once sharing is on.</p>
-      </div>
+      <h2>Compatibility reports</h2>
+      <label class="radio"><input type="checkbox" id="cfg-share"> Share compatibility reports (launches and game sessions, with your setup)</label>
+      <label class="radio"><input type="checkbox" id="cfg-reports-auto"> Send the "how did it run?" answer without a preview</label>
+      <p class="muted">No account is needed. A report carries a random ID made on this computer, never a name, and home paths are replaced with ~.</p>
 
       <h2>Labs</h2>
-      <p class="muted">Experimental settings. They can break Battle.net or a game. Reports sent while a Labs setting is on are marked Modified and kept off the public Compatibility board.</p>
+      <p class="muted">Experimental settings. They can break Battle.net or a game. Reports sent while a Labs setting is on are marked Modified and kept off the public compatibility table.</p>
       <label class="radio"><input type="checkbox" id="cfg-lab-wow64"> Wine WoW64 mode</label>
       <p class="muted">Runs 32-bit Windows code without 32-bit Linux drivers (PROTON_USE_WOW64=1). Takes effect the next time Battle.net starts.</p>
       <label class="radio"><input type="checkbox" id="cfg-lab-direct"> Run Proton directly, without the Steam Runtime container</label>
@@ -109,10 +120,9 @@
       </div>
       <textarea id="report-comment" rows="3" placeholder="Anything worth noting? Optional."></textarea>
       <p id="report-public" class="muted hidden">Your launcher log is attached and will be posted publicly with this report; on World of Warcraft, a crash file from the last six hours goes with it when the game wrote one. Home paths are replaced with ~.</p>
-      <p id="report-login" class="muted hidden">Log in to BlizzNux to send reports. What you wrote is kept and sent as soon as you log in.</p>
-      <details id="report-preview-wrap"><summary class="muted">What will be sent</summary><pre id="report-preview" class="diag"></pre></details>
+      <details id="report-preview-wrap"><summary id="report-preview-label" class="muted">What will be sent</summary><pre id="report-preview" class="diag"></pre></details>
       <div class="row">
-        <button id="report-send" class="launch" disabled>Send to BlizzNux</button>
+        <button id="report-send" class="launch" disabled>Send report</button>
         <button id="report-skip" class="flat">Not now</button>
         <span id="report-status" class="muted"></span>
       </div>
@@ -175,10 +185,10 @@
         downloaded from Blizzard's own servers on your machine, and the official client runs
         unmodified inside a Proton prefix via umu-launcher.</p>
       <p>Use of Blizzard's services is subject to Blizzard's terms. Some titles cannot run on
-        Linux because of their anti-cheat; see the compatibility list on the BlizzNux wiki.</p>
+        Linux because of their anti-cheat; see the compatibility table on the BlizzNux website.</p>
       <p>BlizzNux launcher is free software under the GNU General Public License v3.0 or later.
-        Source: <a href="#" data-url="https://github.com/BlizzNux/launcher">github.com/BlizzNux/launcher</a>
-        · Wiki: <a href="#" data-url="https://blizznux.com/wiki">blizznux.com/wiki</a></p>
+        Source: <a href="#" data-url="https://linkrobins.com/BlizzNux/launcher">linkrobins.com/BlizzNux/launcher</a>
+        · Website: <a href="#" data-url="https://blizznux.com">blizznux.com</a></p>
     </section>
    </div>
   </div>

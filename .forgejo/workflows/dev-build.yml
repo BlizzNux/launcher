@@ -1,0 +1,164 @@
+name: Dev build
+
+# Mirrors .github/workflows/dev-build.yml on the Forge. Every pull request gets a downloadable
+# test build as a pre-release named dev-pr<number>, replaced on every push and removed when the
+# pull request closes. Never a real release: pre-release, no latest.json, unsigned. Nothing
+# deploys from a dev-pr* tag.
+#
+# Runs on the Forge's CI (label ubuntu-latest, Cloudflare containers). The job runs inside an
+# ubuntu:22.04 container with the packages of scripts/build-env/Dockerfile, so the AppImage is
+# built against glibc 2.35, the same baseline as scripts/container-build.sh.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+concurrency:
+  group: dev-build-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  PR: ${{ github.event.pull_request.number }}
+  REPO: ${{ github.repository }}
+  API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+  TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+jobs:
+  build:
+    if: github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.event.pull_request.head.ref, 'release-v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    container: ubuntu:22.04
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+      RUSTUP_HOME: /opt/rustup
+      CARGO_HOME: /opt/cargo
+    steps:
+      - name: Install the build environment
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl file git patchelf pkg-config wget xz-utils xdg-utils python3 \
+            libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev
+          f=$(curl -fsSL https://nodejs.org/dist/latest-v22.x/SHASUMS256.txt | awk '/linux-x64.tar.xz/{print $2}')
+          curl -fsSL "https://nodejs.org/dist/latest-v22.x/$f" | tar -xJ -C /usr/local --strip-components=1
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "/opt/cargo/bin" >> "$GITHUB_PATH"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      # Current version plus build metadata, e.g. 0.2.39+dev.pr32.5 (see the GitHub workflow for why "+").
+      - name: Work out the dev version
+        id: ver
+        run: |
+          base=$(python3 -c 'import json; print(json.load(open("src-tauri/tauri.conf.json"))["version"])')
+          echo "version=${base%%[-+]*}+dev.pr${PR}.${{ github.run_number }}" >> "$GITHUB_OUTPUT"
+
+      - run: npm ci
+
+      - name: Build the bundles
+        run: npx tauri build --config '{"version":"${{ steps.ver.outputs.version }}","bundle":{"createUpdaterArtifacts":false}}'
+
+      - name: Collect the files
+        run: |
+          out=dist-dev
+          b=src-tauri/target/release
+          mkdir "$out"
+          cp "$b"/bundle/appimage/*.AppImage "$out/BlizzNux-dev-pr${PR}.AppImage"
+          cp "$b"/bundle/deb/*.deb "$b"/bundle/rpm/*.rpm "$out"/
+          cp "$b/blizznux" "$out/blizznux"
+          cp bin/blizznux-run "$out/blizznux-run"
+          ls -l "$out"
+
+      - name: Publish the pre-release
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          TITLE: ${{ github.event.pull_request.title }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          tag="dev-pr$PR"
+          short=${SHA:0:7}
+          H="Authorization: token $TOKEN"
+          web="${{ github.server_url }}/$REPO"
+          link="$web/releases/download/$tag/BlizzNux-dev-pr$PR.AppImage"
+          # Replace the release of the last push, and its tag.
+          curl -sS -X DELETE -H "$H" "$API/releases/tags/$tag" -o /dev/null || true
+          curl -sS -X DELETE -H "$H" "$API/tags/$tag" -o /dev/null || true
+          {
+            echo "**[Download the AppImage]($link)**"
+            echo
+            echo "After downloading: right-click → Properties → Permissions → Is executable, then double-click."
+            echo
+            echo "**$TITLE**"
+            echo
+            echo "Version: $VERSION"
+            echo "Commit: $SHA"
+            echo "Pull request: $web/pulls/$PR"
+            echo
+            echo "Test build, not a release. The launcher's updater ignores it."
+          } > notes.md
+          python3 - "$tag" "$SHA" "Dev build: PR #$PR ($short)" > body.json <<'PY'
+          import json, sys
+          tag, sha, name = sys.argv[1:4]
+          print(json.dumps({"tag_name": tag, "target_commitish": sha, "name": name,
+                            "body": open("notes.md").read(), "prerelease": True, "draft": False}))
+          PY
+          id=$(curl -fsS -X POST -H "$H" -H 'Content-Type: application/json' -d @body.json "$API/releases" \
+            | python3 -c 'import sys,json; print(json.load(sys.stdin)["id"])')
+          for f in dist-dev/*; do
+            curl -fsS -X POST -H "$H" -F "attachment=@$f" "$API/releases/$id/assets?name=$(basename "$f")" -o /dev/null
+          done
+
+      - name: Comment on the pull request
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          tag="dev-pr$PR"
+          H="Authorization: token $TOKEN"
+          web="${{ github.server_url }}/$REPO"
+          {
+            echo '<!-- dev-build -->'
+            echo "**[Download the AppImage]($web/releases/download/$tag/BlizzNux-dev-pr$PR.AppImage)**"
+            echo
+            echo "After downloading: right-click → Properties → Permissions → Is executable, then double-click."
+            echo
+            echo "Version $VERSION, commit \`${SHA:0:7}\`. [All files]($web/releases/tag/$tag). Test build, not a release; the launcher's updater ignores it."
+          } > comment.md
+          python3 -c 'import json; print(json.dumps({"body": open("comment.md").read()}))' > comment.json
+          id=$(curl -fsS -H "$H" "$API/issues/$PR/comments" | python3 -c '
+          import sys, json
+          c = [x for x in json.load(sys.stdin) if "<!-- dev-build -->" in x["body"]]
+          print(c[0]["id"] if c else "")')
+          if [ -n "$id" ]; then
+            curl -fsS -X PATCH -H "$H" -H 'Content-Type: application/json' -d @comment.json "$API/issues/comments/$id" -o /dev/null
+          else
+            curl -fsS -X POST -H "$H" -H 'Content-Type: application/json' -d @comment.json "$API/issues/$PR/comments" -o /dev/null
+          fi
+
+  cleanup:
+    if: github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository && !startsWith(github.event.pull_request.head.ref, 'release-v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete the pre-release and its tag
+        run: |
+          H="Authorization: token $TOKEN"
+          curl -sS -X DELETE -H "$H" "$API/releases/tags/dev-pr$PR" -o /dev/null || true
+          curl -sS -X DELETE -H "$H" "$API/tags/dev-pr$PR" -o /dev/null || true
+
+      - name: Mark the comment as removed
+        run: |
+          H="Authorization: token $TOKEN"
+          id=$(curl -fsS -H "$H" "$API/issues/$PR/comments" | python3 -c '
+          import sys, json
+          c = [x for x in json.load(sys.stdin) if "<!-- dev-build -->" in x["body"]]
+          print(c[0]["id"] if c else "")')
+          if [ -n "$id" ]; then
+            python3 -c 'import json; print(json.dumps({"body": "<!-- dev-build -->\nThe dev build for this pull request was removed.\n"}))' > c.json
+            curl -fsS -X PATCH -H "$H" -H 'Content-Type: application/json' -d @c.json "$API/issues/comments/$id" -o /dev/null
+          fi

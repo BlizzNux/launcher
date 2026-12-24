@@ -1,0 +1,85 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Mirrors .github/workflows/test.yml, which keeps running on GitHub. This one runs on the Forge's
+# CI (label ubuntu-latest, served by the Cloudflare containers): every job is a throwaway
+# container, so the system packages and the Rust toolchain are installed in the job itself.
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install WebKitGTK and GTK development files
+        run: |
+          SUDO=""; [ "$(id -u)" = 0 ] || SUDO="sudo"
+          export DEBIAN_FRONTEND=noninteractive
+          $SUDO apt-get update
+          $SUDO apt-get install -y --no-install-recommends \
+            ca-certificates curl build-essential pkg-config git \
+            libwebkit2gtk-4.1-dev libjavascriptcoregtk-4.1-dev libsoup-3.0-dev libgtk-3-dev \
+            libayatana-appindicator3-dev librsvg2-dev libssl-dev libxdo-dev
+
+      - name: Rust toolchain
+        run: |
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal -c clippy
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Shell scripts parse
+        run: |
+          for f in bin/blizznux-run scripts/release.sh scripts/container-build.sh scripts/pin-watch.sh scripts/test-labs-env.sh install.sh flatpak/build.sh; do
+            bash -n "$f"
+          done
+
+      - name: The window script parses
+        run: |
+          if command -v node >/dev/null 2>&1; then node --check ui/app.js; else echo 'node not installed here, skipped'; fi
+
+      # Without hybrid NVIDIA graphics gpu_env must return success, or set -e ends the
+      # wrapper silently before Proton starts (Fedora report, issue #27).
+      - name: Wrapper GPU setup on machines without hybrid NVIDIA
+        run: |
+          bash -c 'set -euo pipefail
+            eval "$(sed -n "/^hybrid_nvidia()/,/^}/p;/^gpu_env()/,/^}/p" bin/blizznux-run)"
+            hybrid_nvidia() { return 1; }
+            CACHE_DIR=$(mktemp -d)
+            for OFFLOAD in auto off on; do gpu_env; done
+            echo ok'
+
+      - name: Labs environment (DXVK_CONFIG, Xalia, BLIZZNUX_LAB)
+        run: scripts/test-labs-env.sh
+
+      - name: Wrapper arguments and umu download cleanup
+        run: bash scripts/test-blizznux-run.sh
+
+      - name: Unit tests
+        working-directory: src-tauri
+        run: cargo test --lib
+
+      # Only the bug-class groups fail the build: correctness and suspicious.
+      - name: Clippy (bug-class lints)
+        working-directory: src-tauri
+        run: cargo clippy --all-targets --locked -- -D clippy::correctness -D clippy::suspicious
+
+      # Known vulnerabilities in any crate in Cargo.lock (RustSec database). Pinned and
+      # checksum-verified, as on GitHub.
+      - name: Dependency audit (RustSec)
+        working-directory: src-tauri
+        run: |
+          T="${RUNNER_TEMP:-/tmp}"
+          curl -fsSL -o "$T/ca.tgz" "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.22.2/cargo-audit-x86_64-unknown-linux-musl-v0.22.2.tgz"
+          echo "7fb9497f8594b389e5fce5ef9b92db08432996895b2e0c5a0167a69ed445c428  $T/ca.tgz" | sha256sum -c -
+          tar -xzf "$T/ca.tgz" -C "$T"
+          "$T/cargo-audit-x86_64-unknown-linux-musl-v0.22.2/cargo-audit" audit

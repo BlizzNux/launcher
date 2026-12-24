@@ -19,6 +19,13 @@ Please [open issues](https://linkrobins.com/BlizzNux/launcher/issues) and
 - **Checks your computer.** If something is missing for games to run, the launcher tells you
   and offers to fix it.
 - **Keeps itself up to date.** You are told when a new version is ready.
+- **Manages Battle.net and its files.** Settings, Labs options, WoW addons and a log you can read.
+- **Shares compatibility reports, if you let it.** Anonymous, with no account: see
+  [REPORTING.md](REPORTING.md).
+
+The launcher is only the tool. It shows no web pages and has no accounts. Its **Website** button
+opens [blizznux.com](https://blizznux.com) (guides, the compatibility table and the list of
+known issues) and its **Source code** button opens this repository, both in your browser.
 
 ## Get it
 
@@ -43,7 +50,7 @@ maintainer. Problems that only happen on NixOS can go to them first.
 ## What works
 
 The games made by Blizzard run. Call of Duty does not, because its anti-cheat does not allow
-Linux. The full list is on the [BlizzNux wiki](https://blizznux.com/wiki).
+Linux. The full list is on the [BlizzNux website](https://blizznux.com).
 
 ## Contributing
 
@@ -53,8 +60,10 @@ against `main`. Include what you changed and how you tested it.
 
 ## Need help?
 
-Ask on the [BlizzNux forum](https://blizznux.com) or
-[open an issue](https://linkrobins.com/BlizzNux/launcher/issues).
+[Open an issue](https://linkrobins.com/BlizzNux/launcher/issues) for a problem or a question.
+In the launcher, **Settings > Report a problem** opens a new issue there with your setup and log
+already filled in; you see exactly what it contains first, and you sign in to post it. The
+website lists the open issues.
 
 ---
 

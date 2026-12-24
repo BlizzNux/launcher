@@ -1,6 +1,6 @@
-// Where the launcher's webview may go: the bundled page, blizznux.com in the forum frame, the
-// widget frame its sign-up page embeds, and everything else in the user's browser. No other page
-// is ever rendered inside the launcher.
+// Where the launcher's webview may go: the bundled page, and nothing else. Every other address,
+// the website and the source code included, goes to the user's browser. No other page is ever
+// rendered inside the launcher.
 // GPL-3.0-or-later. Not affiliated with Blizzard Entertainment.
 use std::process::Stdio;
 
@@ -57,11 +57,6 @@ pub(crate) fn debug_send_back(uri: &str) {
     }
 }
 
-/// The hosts a frame may show besides our own page. blizznux.com is the forum; the Turnstile host
-/// is the widget the site embeds in a frame on its sign-up and password-reset pages, which cannot
-/// be submitted without it. (Signing in does not use it: `flectar-turnstile` has signin off.)
-const FRAME_HOSTS: [&str; 2] = ["blizznux.com", "challenges.cloudflare.com"];
-
 /// The launcher's own page: `tauri://localhost` from the bundled frontend, and the scheme Tauri
 /// uses for it on the platforms where a custom scheme needs an http form. `about:blank` is what a
 /// frame starts at before its first document.
@@ -90,26 +85,16 @@ pub(crate) fn is_app_page(uri: &str) -> bool {
 /// navigation decision (`webkit_navigation_policy_decision_get_frame` is gone; only the frame name
 /// remains), and the decision Tauri exposes arrives from every frame at once. The destination is
 /// unambiguous in this app: only the bundled page is ever `tauri://localhost`, and the launcher's
-/// own page never navigates the top frame to blizznux.com (the forum lives in the iframe, and its
-/// links the launcher opens itself go through `open_external`). What the allow list lets through
-/// can still replace the top document, so the top document is put back after the load; see
-/// `is_app_page` and the `load-changed` guard in lib.rs.
+/// own page never navigates anywhere else (its links go through `open_external`). The top
+/// document is still checked after each load as a second guard; see `is_app_page` and the
+/// `load-changed` guard in lib.rs.
 pub(crate) fn navigation(uri: &str) -> Nav {
     let Ok(url) = Url::parse(uri) else { return Nav::Refuse };
     if own_page(&url) {
         return Nav::Allow;
     }
     match url.scheme() {
-        // An iframe with `srcdoc` gets its markup from the page that created it: local content,
-        // not another host. Turnstile builds its challenge that way, and refusing it leaves the
-        // widget spinning. Frame content only: `own_page` does not take it, so a top-level
-        // about:srcdoc is still sent back by the `load-changed` guard.
-        "about" if url.path() == "srcdoc" => Nav::Allow,
-        "https" if url.port_or_known_default() == Some(443) => match url.host_str() {
-            // Hosts compare case-insensitively, as DNS does; `Url` has already lowercased this one.
-            Some(host) if FRAME_HOSTS.contains(&host) => Nav::Allow,
-            _ => Nav::External,
-        },
+        // Any web address belongs to the user's browser, never to the launcher's window.
         "http" | "https" => Nav::External,
         // javascript:, data:, blob:, file:, mailto:, anything else: neither loaded nor opened.
         _ => Nav::Refuse,
@@ -117,7 +102,7 @@ pub(crate) fn navigation(uri: &str) -> Nav {
 }
 
 /// A link that asks for a new window (`target="_blank"`, `window.open`, a context-menu entry)
-/// never gets one inside the launcher: any http/https address, the forum's own included, goes to
+/// never gets one inside the launcher: any http/https address goes to
 /// the browser; everything else is dropped.
 pub(crate) fn new_window(uri: &str) -> Nav {
     let Ok(url) = Url::parse(uri) else { return Nav::Refuse };
@@ -143,9 +128,8 @@ pub(crate) fn open_in_browser(uri: &str) {
         .spawn();
 }
 
-/// Tauri's navigation hook, which on Linux is WebKitGTK's `decide-policy` navigation decision:
-/// it fires for the top frame and for every subframe, so the forum frame is covered by the same
-/// rule as the page around it. Returning false cancels the navigation.
+/// Tauri's navigation hook, which on Linux is WebKitGTK's `decide-policy` navigation decision.
+/// Returning false cancels the navigation.
 pub(crate) fn plugin() -> TauriPlugin<tauri::Wry> {
     Builder::new("nav-allowlist")
         .on_navigation(|_webview, url| {
@@ -184,57 +168,28 @@ mod tests {
     }
 
     #[test]
-    fn srcdoc_frames_are_local_content() {
-        // Turnstile builds its challenge in an about:srcdoc frame, whose markup comes from the
-        // page that created it. Refusing it leaves the sign-up widget spinning.
-        assert_eq!(navigation("about:srcdoc"), Nav::Allow);
-        // It is frame content, not the app page: a top-level about:srcdoc is sent back.
-        assert!(!is_app_page("about:srcdoc"));
-    }
-
-    #[test]
-    fn the_forum_stays_in_the_frame() {
+    fn no_web_address_stays_in_the_launcher() {
+        // The website is opened in the browser like every other address; nothing is embedded.
         for uri in [
             "https://blizznux.com",
-            "https://blizznux.com/",
             "https://blizznux.com/d/1-x?y=2#z",
-            "https://blizznux.com/wiki",
-            "https://blizznux.com/login",
-            "https://blizznux.com/logout",
-            "https://blizznux.com/assets/forum.js?v=ca7349b9",
-            "https://blizznux.com:443/d/1-x",
-            "https://user:pass@blizznux.com/d/1-x",
-        ] {
-            assert_eq!(navigation(uri), Nav::Allow, "{uri}");
-        }
-    }
-
-    #[test]
-    fn the_turnstile_frame_of_sign_up_and_reset_is_allowed() {
-        // The site's sign-up and forgot-password pages embed Cloudflare's widget in a frame.
-        assert_eq!(navigation("https://challenges.cloudflare.com/turnstile/v0/api.js"), Nav::Allow);
-        assert_eq!(
-            navigation("https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/if/ov2/av0/x"),
-            Nav::Allow
-        );
-    }
-
-    #[test]
-    fn everything_else_https_goes_to_the_browser() {
-        for uri in [
-            "https://evil.example/",
-            "https://evil.example/d/1-x",
-            "http://blizznux.com/",
-            "http://blizznux.com/d/1-x?y=2#z",
-            "https://blizznux.com.evil.example/",
-            "https://evil.example/?next=https://blizznux.com/",
             "https://www.blizznux.com/",
-            "https://status.blizznux.com/badge.svg",
+            "https://linkrobins.com/BlizzNux/launcher",
+            "https://challenges.cloudflare.com/turnstile/v0/api.js",
+            "https://evil.example/",
+            "http://blizznux.com/",
+            "https://blizznux.com.evil.example/",
             "https://blizznux.com:8443/d/1-x",
-            "https://challenges.cloudflare.com.evil.example/",
+            "https://BlizzNux.COM@evil.example/",
         ] {
             assert_eq!(navigation(uri), Nav::External, "{uri}");
         }
+    }
+
+    #[test]
+    fn a_srcdoc_page_is_not_the_app_page() {
+        assert_eq!(navigation("about:srcdoc"), Nav::Refuse);
+        assert!(!is_app_page("about:srcdoc"));
     }
 
     #[test]
@@ -259,16 +214,6 @@ mod tests {
         for uri in ["", " ", "   ", "://", "http://", "https://", "not a url", "\u{0}", "//blizznux.com"] {
             assert_eq!(navigation(uri), Nav::Refuse, "{uri:?}");
         }
-    }
-
-    #[test]
-    fn host_case_is_ignored_the_way_dns_ignores_it() {
-        // `Url` lowercases the host, so a link written in capitals is the same forum page.
-        assert_eq!(navigation("https://BlizzNux.COM/d/1-x?y=2#z"), Nav::Allow);
-        assert_eq!(navigation("HTTPS://BLIZZNUX.COM/"), Nav::Allow);
-        // and the same trick cannot smuggle another host past the list
-        assert_eq!(navigation("https://BlizzNux.COM.evil.example/"), Nav::External);
-        assert_eq!(navigation("https://BlizzNux.COM@evil.example/"), Nav::External);
     }
 
     #[test]
