@@ -155,7 +155,7 @@ dependencies = [
 
 [[package]]
 name = "blizznux"
-version = "0.2.47"
+version = "0.2.48"
 dependencies = [
  "gio",
  "glib",
