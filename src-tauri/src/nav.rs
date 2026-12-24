@@ -172,14 +172,14 @@ mod tests {
         // The website is opened in the browser like every other address; nothing is embedded.
         for uri in [
             "https://blizznux.com",
-            "https://blizznux.com/d/1-x?y=2#z",
+            "https://blizznux.com/news/?y=2#z",
             "https://www.blizznux.com/",
             "https://linkrobins.com/BlizzNux/launcher",
             "https://challenges.cloudflare.com/turnstile/v0/api.js",
             "https://evil.example/",
             "http://blizznux.com/",
             "https://blizznux.com.evil.example/",
-            "https://blizznux.com:8443/d/1-x",
+            "https://blizznux.com:8443/news/",
             "https://BlizzNux.COM@evil.example/",
         ] {
             assert_eq!(navigation(uri), Nav::External, "{uri}");
@@ -247,8 +247,8 @@ mod tests {
     #[test]
     fn a_new_window_request_never_stays_in_the_launcher() {
         for uri in [
-            "https://blizznux.com/d/1-x",
-            "https://blizznux.com/wiki",
+            "https://blizznux.com/news/",
+            "https://blizznux.com/guides/",
             "https://evil.example/",
             "http://blizznux.com/",
             "https://blizznux.com.evil.example/",
