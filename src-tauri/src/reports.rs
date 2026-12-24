@@ -1460,15 +1460,6 @@ fn outbox() -> Vec<PathBuf> {
     files
 }
 
-/// Every saved report as it stands on disk now; a file that no longer reads as one is left to
-/// the flush, which knows what to do with it.
-fn saved_reports() -> Vec<Pending> {
-    outbox()
-        .iter()
-        .filter_map(|p| fs::read(p).ok().and_then(|b| serde_json::from_slice::<Pending>(&b).ok()))
-        .collect()
-}
-
 /// What a flush did: how many reports got through, and how many the site found too large. Those
 /// stay saved, and the user is told instead of them quietly never arriving.
 #[derive(serde::Serialize)]

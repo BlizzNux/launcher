@@ -1112,9 +1112,12 @@ mod lab_tests {
         fs::write(&umu, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&umu, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(!executable_file(&umu));
-        // Executable for others only: not for its owner, the user running this.
+        // Executable for others only: not for its owner, the user running this. Root may run any
+        // file that has an executable bit at all, so this step means nothing for root (CI runs as root).
         fs::set_permissions(&umu, fs::Permissions::from_mode(0o641)).unwrap();
-        assert!(!executable_file(&umu));
+        if unsafe { libc::geteuid() } != 0 {
+            assert!(!executable_file(&umu));
+        }
         fs::set_permissions(&umu, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(executable_file(&umu));
         assert!(!executable_file(&dir));
