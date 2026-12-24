@@ -9,20 +9,16 @@ This file is the contract between the launcher (this repository) and the site en
   blizznux.com; the endpoint does the Flarum writes with its own key.
 - **Nothing leaves the machine without the user seeing it first**, unless the user has turned
   on automatic sending in Settings. Home paths are replaced with `~` before anything is sent.
-- **Every report needs a login.** The launcher itself works without an account, but every
-  report (bug, run and launch) needs a linked account. It adds `user_token` to every report and
-  the site attributes the report to that account, so a report can be followed up and "works"
-  counts cannot be inflated anonymously. Without a valid token the site answers `401
-  {"error": …, "code": "login_required"}`. The launcher does not send a report while it is
-  logged out: it holds the report in its outbox and sends it right after the user logs in (see
-  *Reports that could not be delivered* and *Account link* below). Only linked users can opt
-  into automatic sharing.
+- **Reports need no account** (phase 1 of the plan in BlizzNux/blizznux issue 57). The launcher sends
+  no `user_token`. The Worker protects itself with limits per install and per IP, and counts
+  **distinct installs that agree**, so one install sending many reports moves nothing. A report
+  that is held in the outbox no longer waits for a login.
 - Each install also carries a random `install_id` (UUID v4, generated once, stored in the
   launcher config) so the endpoint can rate-limit and de-duplicate.
 
 ## Endpoint
 
-`POST https://blizznux.com/api/launcher/reports`
+`POST https://reports.blizznux.com/v1/reports` (the BlizzNux/reports Worker; the domain is still a placeholder)
 `Content-Type: application/json`
 
 The launcher reads the URL from `BLIZZNUX_REPORT_URL` when set (used for testing against a
@@ -35,7 +31,6 @@ local stub); the default is the URL above.
   "schema": 1,
   "type": "bug" | "run" | "launch",
   "install_id": "4b9e…",
-  "user_token": "…",            // the account link; the site answers 401 login_required without a valid one
   "launcher_version": "0.2.0",
   "created_at": "2026-10-02T18:40:00Z",
   "system": {
@@ -121,9 +116,7 @@ in-app bug report ("Report a problem") has no game, and neither has the automati
 launch sends, so neither sends one. The site shows the crash file in the report post and does
 not store it.
 
-Report types and when the launcher sends them. Every type needs a logged-in launcher: the
-automatic ones are only sent by a linked launcher anyway, and a report the user sends while
-logged out is kept and goes out right after they log in (see below). A `bug` that a failed
+Report types and when the launcher sends them. A `bug` that a failed
 launch triggers is automatic too, and only for users who turned on automatic bug reports.
 
 | type | when | outcome | sent |
@@ -134,9 +127,8 @@ launch triggers is automatic too, and only for users who turned on automatic bug
 
 ### Response
 
-`201 Created` with `{ "url": "https://blizznux.com/d/123-…" }`, the discussion the report
-landed in; it may be a private thread, and an `ok` launch recorded without any public post has
-none to show. The launcher treats any `2xx` as delivered. `429` when rate-limited, `413` when the body is over 256 KB, `400` with `{ "error":
+`201 Created` with `{ "status": "accepted" }`; `202` with `{ "status": "duplicate" }` or `{ "status": "not tracked" }`.
+There is no discussion `url` any more. The launcher treats any `2xx` as delivered. `429` when rate-limited, `413` when the body is over 256 KB, `400` with `{ "error":
 "…" }` for a malformed body, and `401 {"error": "Log in to BlizzNux to send reports", "code":
 "login_required"}` for a report without a valid `user_token` (every type, including a failed
 launch). The launcher reads the `error` text from the answer and shows it; it treats `401` as
@@ -183,6 +175,8 @@ week:
 Automatic reports are not kept.
 
 ## Account link (pairing)
+
+> Legacy: reports no longer use it, and phase 4 of the plan removes it from the launcher. Held-for-login behaviour above (`needs_login`, `401 login_required`) is likewise only kept for outbox files an older launcher wrote.
 
 Logging in links the launcher automatically, inside the launcher's embedded view, with
 Flarum's own login dialog. No code is typed, no credential crosses between pages, and no

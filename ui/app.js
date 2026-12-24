@@ -207,10 +207,10 @@ function askSharing(username) {
 // ---- reports to BlizzNux ----
 let report = { kind: "run", game: null, outcome: null, body: null };
 
-// Every report needs a login. Logged out, Send keeps the report and opens the login instead.
+// Reports need no account: the login prompt is always hidden and Send always sends.
 function showReportLogin() {
-  $("#report-login").classList.toggle("hidden", account.linked);
-  $("#report-send").textContent = account.linked ? "Send to BlizzNux" : "Log in and send";
+  $("#report-login").classList.add("hidden");
+  $("#report-send").textContent = "Send to BlizzNux";
 }
 
 // Problem answers carry the launcher log, and the site shows it in the game's thread.
@@ -294,7 +294,7 @@ async function onGameEnded(ev) {
   const g = ev.payload || {};
   const mins = Math.round((g.seconds || 0) / 60);
   const auto = (await invoke("read_config")).REPORTS_AUTO === "1";
-  const now = auto && account.linked;   // logged out, every answer goes through the login first
+  const now = auto;
   await openReport("run", { code: g.code, name: g.name }, `${g.name} ran for about ${mins} minute${mins === 1 ? "" : "s"}. Your setup and the game build are attached${now ? " and will be sent as soon as you pick an answer" : ""}.`);
   report.auto = now;
 }

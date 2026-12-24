@@ -10,7 +10,8 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::{current_prefix, home, load_config, save_config};
 
-pub const DEFAULT_REPORT_URL: &str = "https://blizznux.com/api/launcher/reports";
+// The reports Worker (BlizzNux/reports): no account, no login. The domain is a placeholder until it is decided.
+pub const DEFAULT_REPORT_URL: &str = "https://reports.blizznux.com/v1/reports";
 pub const DEFAULT_LINK_URL: &str = "https://blizznux.com/api/launcher/link";
 /// The page a launcher that is not logged in opens: the forum's front page. With the pairing cookie
 /// in place the site shows its login box there once, and it can be closed; nobody is made to log in.
@@ -883,16 +884,6 @@ fn forget_link() -> Result<(), String> {
     save_config(&c)
 }
 
-fn user_token() -> String {
-    load_config().get("USER_TOKEN").cloned().unwrap_or_default()
-}
-
-/// The account the link belongs to, by name. The outbox records only this, never the token, and
-/// nothing is recorded while no token is stored (logged out, or a link ended by the site).
-fn linked_account() -> Option<String> {
-    account_in(&load_config())
-}
-
 /// The account linked now, and the one whose link was forgotten before it.
 fn linked_accounts() -> (Option<String>, Option<String>) {
     let c = load_config();
@@ -1258,7 +1249,6 @@ pub fn report_body(kind: String, game: Option<String>, outcome: Option<String>, 
 /// report carries (REPORTING.md) can be checked without a prefix, a log or a graphics card.
 struct Parts {
     install_id: String,
-    user_token: String,
     created_at: String,
     system: SystemProfile,
     battlenet: BattlenetInfo,
@@ -1281,7 +1271,6 @@ fn live(kind: &str, game: Option<&str>, outcome: Option<&str>) -> Parts {
     };
     Parts {
         install_id: install_id(),
-        user_token: user_token(),
         created_at: now_iso(),
         system: system_profile(),
         battlenet: battlenet_info(),
@@ -1303,7 +1292,6 @@ fn assemble(kind: &str, outcome: Option<&str>, comment: Option<&str>, parts: Par
         "schema": 1,
         "type": kind,
         "install_id": parts.install_id,
-        "user_token": parts.user_token,
         "launcher_version": env!("CARGO_PKG_VERSION"),
         "created_at": parts.created_at,
         "system": parts.system,
@@ -1609,7 +1597,6 @@ pub struct Submitted {
 /// One that cannot be built at all is not kept: the user is told why instead.
 #[tauri::command]
 pub async fn submit_report(kind: String, game: Option<String>, outcome: Option<String>, comment: Option<String>) -> Result<Submitted, String> {
-    let linked = !user_token().is_empty();
     let mut pending = Pending {
         kind: kind.clone(),
         game: game.clone(),
@@ -1620,17 +1607,15 @@ pub async fn submit_report(kind: String, game: Option<String>, outcome: Option<S
         report: None,
         refused_by: None,
         needs_login: false,
-        // Whose report this is: it goes out only under the same account, never under whoever
-        // happens to be logged in when it is tried again.
-        account: linked_account(),
+        // Reports need no account any more; kept for outbox files an older launcher wrote.
+        account: None,
         lab: Vec::new(),
     };
     let mut body = match build_outcome(build(kind, game, outcome, comment)) {
         BuildOutcome::Send(body) => body,
         BuildOutcome::Error(why) => return Err(why),
     };
-    // Without a login the site can only answer "log in first": skip that round trip.
-    let sent = if linked { post_report(&mut body).await.result } else { Err(SendError::LoginRequired(LOGIN_NEEDED.into())) };
+    let sent = post_report(&mut body).await.result;
     let e = match sent {
         Ok(url) => return Ok(Submitted { sent: true, url, reason: String::new(), needs_login: false, retry: false }),
         Err(e) => e,
@@ -1638,16 +1623,8 @@ pub async fn submit_report(kind: String, game: Option<String>, outcome: Option<S
     pending.lab = body["lab"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
     pending.build = body["game"]["version"].as_str().unwrap_or_default().to_string();
     let reason = match e {
-        SendError::LoginRequired(why) => {
-            // A launcher that thought it was logged in holds a link the site has ended.
-            if linked {
-                forget_link()?;
-            }
-            pending.needs_login = true;
-            pending.report = Some(without_token(body));
-            why
-        }
-        SendError::Unreachable(why) => {
+        // The reports Worker never asks for a login; an answer of 401 (an old address) is kept like an outage.
+        SendError::LoginRequired(why) | SendError::Unreachable(why) => {
             pending.report = Some(without_token(body));
             why
         }
@@ -1721,6 +1698,18 @@ fn held(pending: &Pending, linked: Option<&str>, last: Option<&str>, now: u64) -
     }
 }
 
+/// What a start does with a saved report now that reports need no account: send it, unless it
+/// has expired or the site refused it for this launcher version.
+fn held_anonymous(pending: &Pending, now: u64) -> Held {
+    if now.saturating_sub(pending.saved_at) > PENDING_SECS {
+        Held::Expired
+    } else if pending.refused_by.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
+        Held::Wait
+    } else {
+        Held::Send
+    }
+}
+
 fn outbox() -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = fs::read_dir(outbox_dir())
         .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().map_or(false, |x| x == "json")).collect())
@@ -1765,21 +1754,19 @@ pub struct Flushed {
 /// reports got through, and how many the site found too large to take.
 #[tauri::command]
 pub async fn flush_reports() -> Flushed {
-    let (linked, last) = linked_accounts();
     let mut sent = 0;
     let mut too_large = 0;
     for path in outbox() {
         let discard = || { let _ = fs::remove_file(&path); };
         let Some(mut pending) = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Pending>(&b).ok()) else { discard(); continue };
-        match held(&pending, linked.as_deref(), last.as_deref(), now_secs()) {
+        match held_anonymous(&pending, now_secs()) {
             Held::Expired => { discard(); continue }
             Held::Wait | Held::OtherAccount => continue,
             Held::Send => {}
         }
         let mut body = match pending.report.clone() {
-            Some(mut body) => {
-                let Some(fields) = body.as_object_mut() else { discard(); continue };
-                fields.insert("user_token".into(), user_token().into());
+            Some(body) => {
+                if !body.is_object() { discard(); continue }
                 body
             }
             None => match build(pending.kind.clone(), pending.game.clone(), pending.outcome.clone(), pending.comment.clone()) {
@@ -1812,10 +1799,7 @@ pub async fn flush_reports() -> Flushed {
             // The site has ended this link: keep the report for the next login and stop, the
             // rest would get the same answer. No retry until then, so this never loops.
             Err(SendError::LoginRequired(why)) => {
-                eprintln!("[report] saved {} report needs a login: {why}", pending.kind);
-                pending.needs_login = true;
-                let _ = save_pending(&path, &pending);
-                let _ = forget_link();
+                eprintln!("[report] saved {} report got a login answer, kept for the next start: {why}", pending.kind);
                 break;
             }
             // Kept as it is, and the user is told: a report the site cannot take as it stands is
@@ -2805,7 +2789,6 @@ mod tests {
     fn machine() -> Parts {
         Parts {
             install_id: "0a4e1c52-7ab0-4a5c-9d34-0f7f5a3e9c11".into(),
-            user_token: "token".into(),
             created_at: "2026-11-21T10:00:00Z".into(),
             system: SystemProfile {
                 distro: "CachyOS Linux".into(),
@@ -2833,14 +2816,14 @@ mod tests {
         let body = assemble("bug", None, Some("it broke"), machine()).unwrap();
         assert_eq!(
             fields(&body),
-            ["battlenet", "comment", "crash", "created_at", "game", "install_id", "launcher_version", "log", "schema", "system", "type", "user_token"]
+            ["battlenet", "comment", "crash", "created_at", "game", "install_id", "launcher_version", "log", "schema", "system", "type"]
         );
         // No game to attach a crash file to, no comment, no fresh crash file: none of them is sent.
         let mut p = machine();
         p.game = None;
         p.crash = None;
         let body = assemble("bug", None, Some(""), p).unwrap();
-        assert_eq!(fields(&body), ["battlenet", "created_at", "install_id", "launcher_version", "log", "schema", "system", "type", "user_token"]);
+        assert_eq!(fields(&body), ["battlenet", "created_at", "install_id", "launcher_version", "log", "schema", "system", "type"]);
     }
 
     #[test]
@@ -2850,7 +2833,7 @@ mod tests {
             let body = run(outcome);
             assert_eq!(
                 fields(&body),
-                ["battlenet", "comment", "created_at", "game", "install_id", "launcher_version", "outcome", "schema", "system", "type", "user_token"]
+                ["battlenet", "comment", "created_at", "game", "install_id", "launcher_version", "outcome", "schema", "system", "type"]
             );
             assert_eq!(body["comment"], "");
         }
@@ -2858,7 +2841,7 @@ mod tests {
             let body = run(outcome);
             assert_eq!(
                 fields(&body),
-                ["battlenet", "comment", "crash", "created_at", "game", "install_id", "launcher_version", "log", "outcome", "schema", "system", "type", "user_token"]
+                ["battlenet", "comment", "crash", "created_at", "game", "install_id", "launcher_version", "log", "outcome", "schema", "system", "type"]
             );
         }
     }
@@ -2871,10 +2854,10 @@ mod tests {
             assemble("launch", Some(outcome), Some("ignored"), p).unwrap()
         };
         let ok = launch("ok");
-        assert_eq!(fields(&ok), ["battlenet", "created_at", "install_id", "launcher_version", "outcome", "schema", "system", "target", "type", "user_token"]);
+        assert_eq!(fields(&ok), ["battlenet", "created_at", "install_id", "launcher_version", "outcome", "schema", "system", "target", "type"]);
         let failed = launch("failed");
         // No game, so no crash file, and a launch carries no comment.
-        assert_eq!(fields(&failed), ["battlenet", "created_at", "install_id", "launcher_version", "log", "outcome", "schema", "system", "target", "type", "user_token"]);
+        assert_eq!(fields(&failed), ["battlenet", "created_at", "install_id", "launcher_version", "log", "outcome", "schema", "system", "target", "type"]);
     }
 
     #[test]
@@ -3014,6 +2997,16 @@ mod tests {
             account: account.map(String::from),
             lab: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_saved_report_is_sent_without_any_account_unless_expired_or_refused() {
+        let now = 1_000_000;
+        assert_eq!(held_anonymous(&saved(now, None, true, Some("alice")), now), Held::Send);
+        assert_eq!(held_anonymous(&saved(now, None, false, None), now), Held::Send);
+        assert_eq!(held_anonymous(&saved(now, Some(env!("CARGO_PKG_VERSION")), false, None), now), Held::Wait);
+        assert_eq!(held_anonymous(&saved(now, Some("0.0.1"), false, None), now), Held::Send);
+        assert_eq!(held_anonymous(&saved(now - PENDING_SECS - 1, None, false, None), now), Held::Expired);
     }
 
     #[test]
