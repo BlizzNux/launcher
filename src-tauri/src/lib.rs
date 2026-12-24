@@ -14,8 +14,6 @@ mod notify;
 mod reports;
 mod updates;
 
-const FORUM_HOST: &str = "blizznux.com";
-
 pub(crate) fn home() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/".into()))
 }
@@ -126,7 +124,7 @@ fn fetch_status(status: reqwest::StatusCode) -> Result<(), String> {
 async fn fetch_json(url: String) -> Result<serde_json::Value, String> {
     let u: url::Url = url.parse().map_err(|e: url::ParseError| e.to_string())?;
     match u.host_str() {
-        Some(FORUM_HOST) | Some("api.github.com") => {}
+        Some("api.github.com") => {}
         _ => return Err("host not allowed".into()),
     }
     let client = reqwest::Client::builder()
@@ -215,13 +213,23 @@ pub(crate) fn load_config() -> BTreeMap<String, String> {
     if let Ok(text) = fs::read_to_string(config_path()) {
         for line in text.lines() {
             if let Some((k, v)) = line.split_once('=') {
-                if matches!(k, "PREFIX" | "OFFLOAD" | "INSTALL_ID" | "REPORTS_AUTO" | "USER_TOKEN" | "USERNAME" | "LAST_USERNAME" | "REPORTS_SHARE" | "BUG_AUTO" | "LAST_LAUNCH_OK" | "LAST_RUN_OK" | "LAB_WOW64" | "LAB_PROTON_DIR" | "LAB_DIRECT_PROTON" | "LAB_BNET_FPS" | "ZOOM") {
+                if matches!(k, "PREFIX" | "OFFLOAD" | "INSTALL_ID" | "REPORTS_AUTO" | "REPORTS_SHARE" | "LAST_LAUNCH_OK" | "LAST_RUN_OK" | "LAB_WOW64" | "LAB_PROTON_DIR" | "LAB_DIRECT_PROTON" | "LAB_BNET_FPS" | "ZOOM") {
                     map.insert(k.to_string(), v.to_string());
                 }
             }
         }
     }
     map
+}
+
+/// An earlier launcher kept an account token and name in the config. Accounts are gone: a config
+/// that still holds them is rewritten without them, which `save_config` does by only keeping the
+/// keys it knows.
+fn forget_account_keys() {
+    let old = fs::read_to_string(config_path()).unwrap_or_default();
+    if old.lines().any(|l| l.starts_with("USER_TOKEN=") || l.starts_with("USERNAME=") || l.starts_with("LAST_USERNAME=") || l.starts_with("BUG_AUTO=")) {
+        let _ = save_config(&load_config());
+    }
 }
 
 #[tauri::command]
@@ -244,7 +252,7 @@ pub(crate) fn save_config(current: &BTreeMap<String, String>) -> Result<(), Stri
         current.get("PREFIX").cloned().unwrap_or_default(),
         current.get("OFFLOAD").cloned().unwrap_or_else(|| "auto".into()),
     );
-    for k in ["INSTALL_ID", "REPORTS_AUTO", "USER_TOKEN", "USERNAME", "LAST_USERNAME", "REPORTS_SHARE", "BUG_AUTO", "LAST_LAUNCH_OK", "LAST_RUN_OK", "LAB_WOW64", "LAB_PROTON_DIR", "LAB_DIRECT_PROTON", "LAB_BNET_FPS", "ZOOM"] {
+    for k in ["INSTALL_ID", "REPORTS_AUTO", "REPORTS_SHARE", "LAST_LAUNCH_OK", "LAST_RUN_OK", "LAB_WOW64", "LAB_PROTON_DIR", "LAB_DIRECT_PROTON", "LAB_BNET_FPS", "ZOOM"] {
         if let Some(v) = current.get(k).filter(|v| !v.is_empty()) {
             text.push_str(&format!("{k}={v}\n"));
         }
@@ -268,7 +276,7 @@ fn write_config(values: BTreeMap<String, String>) -> Result<(), String> {
                 check_proton_dir(&dir)?;
             }
             current.insert(k, dir);
-        } else if matches!(k.as_str(), "OFFLOAD" | "REPORTS_AUTO" | "REPORTS_SHARE" | "BUG_AUTO" | "LAB_WOW64" | "LAB_DIRECT_PROTON" | "LAB_BNET_FPS") {
+        } else if matches!(k.as_str(), "OFFLOAD" | "REPORTS_AUTO" | "REPORTS_SHARE" | "LAB_WOW64" | "LAB_DIRECT_PROTON" | "LAB_BNET_FPS") {
             current.insert(k, v.trim().to_string());
         }
     }
@@ -814,7 +822,7 @@ pub fn cli(cmd: &str, _rest: &[String]) -> i32 {
             let game = _rest.first().cloned();
             let outcome = _rest.get(1).cloned();
             let comment = _rest.get(2).cloned();
-            if std::env::var_os("BLIZZNUX_SEND").is_some() {
+            if std::env::var_os("BLIZZNUX_SEND").is_some() && kind != "bug" {
                 match tauri::async_runtime::block_on(reports::submit_report(kind.into(), game, outcome, comment)) {
                     Ok(r) if r.sent => Ok(format!("sent → {}", r.url)),
                     Ok(r) => Ok(format!("saved for later: {}", r.reason)),
@@ -822,7 +830,7 @@ pub fn cli(cmd: &str, _rest: &[String]) -> i32 {
                 }
             } else {
                 match reports::report_body(kind.into(), game, outcome, comment) {
-                    Ok(body) => Ok(format!("{}\n(not sent; set BLIZZNUX_SEND=1 to send)", serde_json::to_string_pretty(&body).unwrap_or_default())),
+                    Ok(body) => Ok(format!("{}\n(not sent; BLIZZNUX_SEND=1 sends a run report; a problem is filed as an issue from the app)", serde_json::to_string_pretty(&body).unwrap_or_default())),
                     Err(e) => { eprintln!("error: {e}"); return 1; }
                 }
             }
@@ -830,7 +838,7 @@ pub fn cli(cmd: &str, _rest: &[String]) -> i32 {
         "agent-state" => serde_json::to_string_pretty(&reports::agent_state()),
         "flush-reports" => {
             let f = tauri::async_runtime::block_on(reports::flush_reports());
-            Ok(if f.too_large > 0 { format!("{} sent, {} too large for the site and kept", f.sent, f.too_large) } else { format!("{} sent", f.sent) })
+            Ok(if f.too_large > 0 { format!("{} sent, {} too large for the report service and kept", f.sent, f.too_large) } else { format!("{} sent", f.sent) })
         }
         _ => { eprintln!("unknown command"); return 2; }
     };
@@ -866,11 +874,10 @@ pub fn run() {
     set_app_id();
     #[cfg(target_os = "linux")]
     glprobe::maybe_reexec();
-    // WebKitGTK renders with hardware acceleration by default. If the forum view shows
+    // WebKitGTK renders with hardware acceleration by default. If the window shows
     // glitches on your GPU, start with WEBKIT_DISABLE_DMABUF_RENDERER=1 to use the fallback path.
     tauri::Builder::default()
-        // The window only ever renders the bundled page, the forum, and the Turnstile frame the
-        // site's sign-up and reset pages embed; every other link goes to the user's browser
+        // The window only ever renders the bundled page; every link goes to the user's browser
         // (see nav.rs).
         .plugin(nav::plugin())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -882,9 +889,7 @@ pub fn run() {
         })
         .setup(|app| {
             reports::watch_session(app.handle().clone());
-            // blizznux.com is shown in a frame inside our own page. WebKitGTK refuses
-            // third-party cookies by default, which would log the user out of the forum on
-            // every visit, so allow cookies for the embedded site.
+            forget_account_keys();
             // Test aid: BLIZZNUX_AUTO_UPDATE=1 installs an available update without clicking.
             if std::env::var_os("BLIZZNUX_AUTO_UPDATE").is_some() {
                 let h = app.handle().clone();
@@ -917,8 +922,8 @@ pub fn run() {
                 let _ = main.with_webview(|platform| {
                     #[cfg(target_os = "linux")]
                     {
-                        use webkit2gtk::{CookieManagerExt, WebContextExt, WebViewExt};
-                        // Ctrl +/-/0 zoom, caught here because the forum frame takes the keys otherwise.
+                        use webkit2gtk::WebViewExt;
+                        // Ctrl +/-/0 zoom.
                         {
                             use gtk::glib::Propagation;
                             use gtk::gdk::ModifierType;
@@ -938,11 +943,6 @@ pub fn run() {
                                 let _ = save_config(&cfg);
                                 Propagation::Stop
                             });
-                        }
-                        if let Some(ctx) = platform.inner().context() {
-                            if let Some(cm) = ctx.cookie_manager() {
-                                cm.set_accept_policy(webkit2gtk::CookieAcceptPolicy::Always);
-                            }
                         }
                         // A link that asks for a new window (target="_blank", window.open, "open
                         // link in new window") must not put a second webview on screen. wry
@@ -978,13 +978,10 @@ pub fn run() {
                                 true
                             });
                         }
-                        // The allow list lets the forum and the Turnstile frame through, because
-                        // they are what the embedded view shows, and any page can ask the top
-                        // document to go there. The top document must stay ours: after a load
-                        // that left it, load the app page again. This is a send-back after the
-                        // load, not a cancel — an allowed page can be on screen for the instant
-                        // before our page is restored. Only a finished load is looked at, and a
-                        // loaded app page is left alone, so the send-back cannot loop.
+                        // The top document must stay ours: a page that somehow replaced it is
+                        // put back once it has loaded. This is a send-back after the load, not a
+                        // cancel. Only a finished load is looked at, and a loaded app page is left
+                        // alone, so the send-back cannot loop.
                         // BLIZZNUX_NAV_DEBUG=1: print each send-back to stderr (see nav.rs).
                         {
                             use webkit2gtk::LoadEvent;
@@ -998,24 +995,6 @@ pub fn run() {
                                     WebViewExt::load_uri(wv, nav::APP_PAGE);
                                 }
                             });
-                        }
-                        // BLIZZNUX_NET_DEBUG=1: print the site's console and every request status to stderr.
-                        if std::env::var_os("BLIZZNUX_NET_DEBUG").is_some() {
-                            use webkit2gtk::{SettingsExt, UserContentManagerExt};
-                            let wv = platform.inner();
-                            if let Some(settings) = WebViewExt::settings(&wv) {
-                                settings.set_enable_write_console_messages_to_stdout(true);
-                            }
-                            if let Some(ucm) = wv.user_content_manager() {
-                                let script = webkit2gtk::UserScript::new(
-                                    NET_DEBUG_JS,
-                                    webkit2gtk::UserContentInjectedFrames::AllFrames,
-                                    webkit2gtk::UserScriptInjectionTime::Start,
-                                    &[],
-                                    &[],
-                                );
-                                ucm.add_script(&script);
-                            }
                         }
                     }
                 });
@@ -1047,17 +1026,11 @@ pub fn run() {
             reports::build_report,
             reports::send_report,
             reports::submit_report,
+            reports::problem_draft,
             reports::flush_reports,
-            reports::waiting_reports,
-            reports::other_account_reports,
-            reports::account_status,
             reports::session_state,
             reports::close_battlenet,
             reports::reset_prefix_processes,
-            reports::link_start,
-            reports::link_poll,
-            reports::link_cancel,
-            reports::link_check,
             updates::update_check,
             updates::update_install,
             updates::battlenet_update_check,
@@ -1068,23 +1041,6 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running BlizzNux");
 }
-
-/// Request/response tracer injected into every frame when BLIZZNUX_NET_DEBUG is set.
-/// Logs method, URL and status only; response bodies are logged for failures alone.
-#[cfg(target_os = "linux")]
-const NET_DEBUG_JS: &str = r#"(function(){
-  if (!/blizznux\.com$/.test(location.hostname)) return;
-  var log = function(kind, method, url, status, body){ try { console.log('NETDBG ' + kind + ' ' + method + ' ' + url + ' -> ' + status + (body ? ' :: ' + body : '')); } catch(e){} };
-  var skip = function(u){ return /\.(js|css|png|svg|woff2?)(\?|$)/.test(u) || /cdn-cgi\/rum/.test(u); };
-  var open = XMLHttpRequest.prototype.open;
-  XMLHttpRequest.prototype.open = function(m, u){ this.__m = m; this.__u = String(u); return open.apply(this, arguments); };
-  var send = XMLHttpRequest.prototype.send;
-  XMLHttpRequest.prototype.send = function(){ var x = this; x.addEventListener('loadend', function(){ if (skip(x.__u)) return; var ok = x.status >= 200 && x.status < 300; var b = ''; try { b = ok ? '' : String(x.responseText).slice(0, 300); } catch(e){} log('xhr', x.__m, x.__u, x.status, b); }); return send.apply(this, arguments); };
-  var f = window.fetch;
-  window.fetch = function(input, init){ var u = typeof input === 'string' ? input : (input && input.url) || ''; var m = (init && init.method) || (input && input.method) || 'GET'; return f.apply(this, arguments).then(function(r){ if (!skip(u)) { if (r.ok) log('fetch', m, u, r.status, ''); else r.clone().text().then(function(t){ log('fetch', m, u, r.status, t.slice(0,300)); }, function(){ log('fetch', m, u, r.status, ''); }); } return r; }, function(e){ log('fetch', m, u, 'ERR', String(e)); throw e; }); };
-  window.addEventListener('error', function(e){ log('jserror', '', location.pathname, '', String(e.message)); });
-  window.addEventListener('unhandledrejection', function(e){ log('rejection', '', location.pathname, '', String(e.reason && (e.reason.message || e.reason)).slice(0, 300)); });
-})();"#;
 
 /// A folder that can serve as the Proton to use: it exists and holds an executable file named
 /// `proton`. The error is what the user is shown.

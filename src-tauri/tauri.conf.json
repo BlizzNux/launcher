@@ -21,7 +21,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; frame-src https://blizznux.com https://challenges.cloudflare.com; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data: https://blizznux.com https://uploads.blizznux.com; style-src 'self' 'unsafe-inline'; script-src 'self'"
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'"
     }
   },
   "bundle": {
@@ -39,7 +39,7 @@
     ],
     "category": "Game",
     "shortDescription": "Battle.net games on Linux through Proton, no Steam needed",
-    "longDescription": "BlizzNux installs, imports and launches Battle.net through Proton via umu-launcher, with the latest BlizzNux updates and the community forum built in. Not affiliated with Blizzard Entertainment.",
+    "longDescription": "BlizzNux installs, imports and launches Battle.net through Proton via umu-launcher, with buttons for the BlizzNux website and source code. Not affiliated with Blizzard Entertainment.",
     "resources": [
       "../bin/blizznux-run"
     ],

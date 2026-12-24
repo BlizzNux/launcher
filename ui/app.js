@@ -1,10 +1,11 @@
-// BlizzNux launcher control bar. The BlizzNux.com view sits above this bar; the Rust side
-// resizes this webview between "bar" (bottom strip) and "full" (settings, disclaimer).
+// BlizzNux launcher window: a home view above a control bar, with panels (settings, addons,
+// reports, setup) on top. The website and the source code open in the user's browser; nothing
+// from the web is shown inside the launcher, and there are no accounts.
 const { invoke } = window.__TAURI__.core;
 const $ = (s) => document.querySelector(s);
 
-const FORUM = "https://blizznux.com/";
-const SITE_ORIGIN = "https://blizznux.com";
+const WEBSITE = "https://blizznux.com";
+const SOURCE = "https://linkrobins.com/BlizzNux/launcher";
 const RELEASES = "https://api.github.com/repos/BlizzNux/launcher/releases/latest";
 
 let statusTimer;
@@ -57,188 +58,56 @@ function offerFix(name, steps) {
   };
 }
 
-// ---- BlizzNux account ----
-let account = { linked: false, username: "", sharing: false };
-
-async function refreshAccount() {
-  try { account = await invoke("account_status"); } catch (e) { console.error(e); return account; }
-  $("#acct-linked").classList.toggle("hidden", !account.linked);
-  $("#acct-name").textContent = account.username;
-  $("#cfg-share").checked = account.sharing;
-  $("#cfg-bug-auto").checked = account.bug_auto;
-  return account;
-}
-
-// Pacing of the login check. Every check starts the whole forum software on the server, so a
-// launcher nobody logs in to must not keep asking: quick while a login is likely, slower after
-// that, and not at all once the pairing has expired. A page load in the embedded view checks at
-// once, because finishing the login reloads the page.
-const POLL_FAST_MS = 2000, POLL_SLOW_MS = 15000, POLL_FAST_FOR_MS = 120000;
-const POLL_MAX_FAILURES = 5, REPAIRS_PER_RUN = 3;
-let pollTimer = null, pollStarted = 0, pollFailures = 0;
-let pairing = false;        // a pairing is open on the site and worth asking about
-let ownNavigation = false;  // the next page load in the embedded view is the launcher's doing
-let repairs = 0;
-
-function stopPolling() { clearTimeout(pollTimer); pollTimer = null; }
-function schedulePoll(ms) { stopPolling(); pollTimer = setTimeout(pollLogin, ms); }
-function pollDelay() { return Date.now() - pollStarted < POLL_FAST_FOR_MS ? POLL_FAST_MS : POLL_SLOW_MS; }
-// Every page the launcher itself puts in the embedded view goes through here, so that its load is
-// not mistaken for the user having logged in.
-function showSite(url) { ownNavigation = true; $("#site").src = url; }
-
-// Not logged in: the embedded view shows the site's front page, where the site opens its login
-// box once and lets the visitor close it. The launcher pairs itself in the background and
-// collects the token once a login lands; an account stays optional. `ask` is a login the user
-// asked for (Log in and send): the page gets a one-time marker, so the view always loads it
-// afresh and the site opens its login box even if one was closed earlier.
-async function startLogin({ navigate = true, delay = 0, ask = false } = {}) {
-  stopPolling();
-  try {
-    const s = await invoke("link_start");
-    pairing = true; pollStarted = Date.now(); pollFailures = 0;
-    if (navigate) {
-      // A page that has only just loaded gets a moment to finish its own requests first: loading
-      // the next one on top of it cuts them short, and the site then flashes an error.
-      if (delay) await new Promise((done) => setTimeout(done, delay));
-      showSite(ask ? `${s.url}${s.url.includes("?") ? "&" : "?"}login=${Date.now()}` : s.url);
-    }
-    schedulePoll(POLL_FAST_MS);
-  } catch (e) {
-    pairing = false;
-    console.error("pairing not started:", e);   // site unreachable: plain forum, try again next launch
-    if (navigate) showSite(FORUM);
-  }
-}
-
-let pollBusy = false;
-
-async function pollLogin() {
-  if (pollBusy || account.linked || !pairing) return;   // one poll in flight; nothing to ask once linked
-  pollBusy = true;
-  stopPolling();
-  let next = null;
-  try {
-    const r = await invoke("link_poll");
-    if (r.status === "linked") {
-      pairing = false;
-      await refreshAccount();
-      // The view stays where it is: the login happened on the site's own page, which has just
-      // reloaded as logged in. Loading it once more would cut that page's requests short.
-      if (r.returning) status(`Logged in as ${r.username}.`); else askSharing(r.username);
-      sendHeld().then(showHeldElsewhere);
-    } else if (r.status === "expired" || r.status === "none") {
-      pairing = false;   // no new pairing by itself: a login or the Log in button starts the next one
-    } else if (r.status === "busy") {
-      // The site asked for a pause (too many requests, or it is down): wait, then carry on.
-      if (++pollFailures < POLL_MAX_FAILURES) next = Math.max(r.retry_after || 30, 5) * 1000; else pairing = false;
-    } else {
-      pollFailures = 0;
-      next = pollDelay();
-    }
-  } catch (e) {
-    // A question that got no answer (the site restarting, a network that blinked) is not the end
-    // of the pairing: count it like a busy answer and ask again, until the failure budget runs out.
-    console.error(e);
-    if (++pollFailures < POLL_MAX_FAILURES) next = pollDelay(); else pairing = false;
-  } finally {
-    pollBusy = false;
-  }
-  if (next !== null && pairing) schedulePoll(next);
-}
-
-// The embedded view finished loading a page. While a pairing is open that may be the login having
-// gone through, so ask right away. After the pairing has expired it is the only sign of a late
-// login: pair again, a few times per run at most.
-function onSiteLoaded() {
-  const own = ownNavigation;
-  ownNavigation = false;
-  if (account.linked) { if (!own) checkLink("load"); return; }   // logging out on the site reloads the page
-  if (own) return;
-  if (pairing) pollLogin();
-  else if (repairs < REPAIRS_PER_RUN) { repairs++; startLogin({ delay: SETTLE_MS }); }
-}
-
-// There is one login, not two that can disagree. The launcher asks the site whether its link
-// still stands at start and whenever the embedded view loads a page by itself. A link the site
-// has ended (revoked on the profile, logged out in the view) is dropped here as well, and the
-// login page comes back; logging in there links the launcher again without further questions.
-const LINK_CHECK_SPACING_MS = 10000, LINK_CHECK_EVERY_MS = 600000, SETTLE_MS = 1500;
-let lastLinkCheck = 0, linkCheckTimer = null;
-
-// `why` is what prompted the question: "start", a page "load" in the embedded view, or the "timer".
-async function checkLink(why = "timer") {
-  if (!account.linked) return;
-  const wait = LINK_CHECK_SPACING_MS - (Date.now() - lastLinkCheck);
-  if (wait > 0) {
-    // Asked a moment ago. Ask again when the spacing allows instead of dropping the question:
-    // a logout right after the launcher started would otherwise go unnoticed.
-    if (!linkCheckTimer) linkCheckTimer = setTimeout(() => { linkCheckTimer = null; checkLink(why); }, wait + 50);
-    return;
-  }
-  lastLinkCheck = Date.now();
-  try {
-    const r = await invoke("link_check");
-    if (r.status !== "revoked") return;
-    await refreshAccount();
-    status("You are logged out of BlizzNux.com.");
-    // Found on a page load: the user has just logged out on the site and is looking at its front
-    // page. Pair quietly and leave that page alone; the login box is for a launcher that starts
-    // logged out, not for someone who has just chosen to log out. Otherwise show the front page
-    // afresh, after the page that is loading at start has settled.
-    if (why === "load") startLogin({ navigate: false });
-    else startLogin({ delay: why === "start" ? SETTLE_MS : 0 });
-  } catch (e) { console.error(e); }
-}
-
-// One inline question in the bar after linking; no dialog. Settings holds the switches after that.
-function askSharing(username) {
-  $("#bar-notice-text").textContent = `Logged in as ${username}. Share compatibility reports with the community?`;
+// One inline question in the bar the first time the launcher starts; no dialog, no account.
+// Settings holds the switch after that.
+function askSharing() {
+  $("#bar-notice-text").textContent = "Share anonymous compatibility reports (launches and game sessions, with your setup)?";
   $("#bar-notice").classList.remove("hidden");
   const done = async (yes) => {
     $("#bar-notice").classList.add("hidden");
-    try { await invoke("write_config", { values: { REPORTS_SHARE: yes ? "1" : "0" } }); await refreshAccount(); } catch (e) { status(String(e), true); }
-    status(yes ? "Sharing verification reports; blizznux.com fills your profile's setup fields from them. Bug reports can be automated in Settings." : "Not sharing. You can change this in Settings.");
+    try { await invoke("write_config", { values: { REPORTS_SHARE: yes ? "1" : "0" } }); $("#cfg-share").checked = yes; } catch (e) { status(String(e), true); }
+    status(yes ? "Sharing compatibility reports without a name or account. You can change this in Settings." : "Not sharing. You can change this in Settings.");
   };
   $("#notice-yes").onclick = () => done(true);
   $("#notice-no").onclick = () => done(false);
 }
 
-// ---- reports to BlizzNux ----
-let report = { kind: "run", game: null, outcome: null, body: null };
+// ---- reports ----
+// "run" answers go to the reports service anonymously. "bug" (Report a problem) is an issue the
+// user files themselves in their browser; nothing is sent from here.
+let report = { kind: "run", game: null, outcome: null, body: null, draft: null };
 
-// Reports need no account: the login prompt is always hidden and Send always sends.
-function showReportLogin() {
-  $("#report-login").classList.add("hidden");
-  $("#report-send").textContent = "Send to BlizzNux";
-}
-
-// Problem answers carry the launcher log, and the site shows it in the game's thread.
+// Problem answers carry the launcher log, and it is shown publicly with the report.
 function showReportPublic() {
   $("#report-public").classList.toggle("hidden", !(report.kind === "run" && ["issues", "broken"].includes(report.outcome)));
 }
 
-// Reports kept until a login go out right after it, without a second preview.
+// Reports saved when the service could not be reached go out at the next start.
 async function sendHeld() {
   try {
     const r = (await invoke("flush_reports")) || {};
     const n = r.sent || 0;
     const tooLarge = r.too_large || 0;
-    if (tooLarge) status(tooLarge === 1 ? "A report saved earlier is too large for the site; it stays saved here." : `${tooLarge} reports saved earlier are too large for the site; they stay saved here.`);
+    if (tooLarge) status(tooLarge === 1 ? "A report saved earlier is too large for the report service; it stays saved here." : `${tooLarge} reports saved earlier are too large for the report service; they stay saved here.`);
     else if (n) status(n === 1 ? "Sent the report saved earlier." : `Sent the ${n} reports saved earlier.`);
   } catch (e) { console.error(e); }
 }
 
-// A saved report belongs to the account it was written for: with another one linked it stays put.
-async function showHeldElsewhere() {
+// Copy text for the user to paste. Clipboard API first; the old way as a fallback.
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* fall through */ }
   try {
-    const n = await invoke("other_account_reports");
-    if (n) status(n === 1 ? "1 saved report belongs to another account and waits until that account is linked again." : `${n} saved reports belong to another account and wait until that account is linked again.`);
-  } catch (e) { console.error(e); }
+    const ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch { return false; }
 }
 
 async function openReport(kind, game, intro) {
-  report = { kind, game, outcome: null, body: null };
+  report = { kind, game, outcome: null, body: null, draft: null };
   $("#report-title").textContent = kind === "run" ? `How did ${game?.name || "the game"} run?` : "Report a problem";
   $("#report-intro").textContent = intro || "";
   $("#outcomes").classList.toggle("hidden", kind !== "run");
@@ -247,14 +116,17 @@ async function openReport(kind, game, intro) {
   $("#report-preview").textContent = "";
   $("#report-status").textContent = "";
   $("#report-send").disabled = kind === "run";
-  showReportLogin();
+  $("#report-send").textContent = kind === "run" ? "Send report" : "Open issue in browser";
   showReportPublic();
-  $("#report-comment").placeholder = kind === "run" ? "Anything worth noting? Optional." : "What went wrong? The launcher log is attached automatically.";
+  $("#report-comment").placeholder = kind === "run" ? "Anything worth noting? Optional." : "What went wrong? Your setup and the launcher log are added below.";
+  $("#report-preview-wrap").open = kind === "bug";
+  $("#report-preview-label").textContent = kind === "run" ? "What will be sent" : "What the issue will contain";
   showPanel("report");
   if (kind === "bug") await previewReport();
 }
 
 async function previewReport() {
+  if (report.kind === "bug") return previewProblem();
   try {
     report.body = await invoke("build_report", { kind: report.kind, game: report.game?.code || null, outcome: report.outcome, comment: $("#report-comment").value });
     $("#report-preview").textContent = JSON.stringify(report.body, null, 2);
@@ -262,19 +134,40 @@ async function previewReport() {
   } catch (e) { report.body = null; $("#report-preview").textContent = ""; $("#report-status").textContent = String(e); }
 }
 
+// What the issue will say, shown before anything opens.
+async function previewProblem() {
+  try {
+    report.draft = await invoke("problem_draft", { comment: $("#report-comment").value });
+    $("#report-preview").textContent = `${report.draft.title}\n\n${report.draft.text}`;
+    $("#report-send").disabled = false;
+  } catch (e) { report.draft = null; $("#report-preview").textContent = ""; $("#report-status").textContent = String(e); }
+}
+
+// Opens the prefilled issue in the browser. What does not fit in the address is copied to the
+// clipboard, and the user is told to paste it.
+async function openProblem() {
+  if (!report.draft) await previewProblem();
+  const d = report.draft;
+  if (!d) return;
+  let note = "Opened in your browser. Sign in to post it.";
+  if (d.clipboard) {
+    const copied = await copyText(d.clipboard);
+    note = copied
+      ? `Opened in your browser. ${d.clipboard_what[0].toUpperCase() + d.clipboard_what.slice(1)} was too long for the address, so it was copied to your clipboard: paste it into the issue.`
+      : `Opened in your browser. ${d.clipboard_what[0].toUpperCase() + d.clipboard_what.slice(1)} was too long for the address and could not be copied; select it in the box above, copy it and paste it into the issue.`;
+  }
+  try { await invoke("open_external", { url: d.url }); $("#report-status").textContent = note; }
+  catch (e) { $("#report-status").textContent = String(e); }
+}
+
 async function sendReport() {
+  if (report.kind === "bug") return openProblem();
   $("#report-send").disabled = true; $("#report-status").textContent = "Sending…";
   try {
     const r = await invoke("submit_report", { kind: report.kind, game: report.game?.code || null, outcome: report.outcome, comment: $("#report-comment").value });
     if (r.sent) {
       $("#report-status").textContent = r.url ? "Sent. Thank you." : "Sent.";
       setTimeout(hidePanel, 1500);
-    } else if (r.needs_login) {
-      // A link the site had ended is gone by now; the login below links the launcher again.
-      await refreshAccount();
-      hidePanel();
-      startLogin({ ask: true });
-      status("Log in to report.");
     } else if (r.retry) {
       $("#report-status").textContent = `${r.reason} Saved: the launcher tries again each time it starts, for up to a week.`;
     } else {
@@ -418,8 +311,19 @@ async function refreshAddonsButton() {
 // whoever started Battle.net and whenever. The button says so instead of starting a second copy.
 let session = { battlenet: false, game: null };
 
+// The home view: what the launcher sees, and the way to the website and the source code.
+function renderHome() {
+  const bnet = !state.installed ? "Not installed yet" : session.game ? `Running, with ${session.game}` : session.battlenet ? "Running" : "Installed, not running";
+  $("#home-bnet").textContent = bnet;
+  $("#home-prefix").textContent = state.prefix || "(none yet)";
+  $("#home-hint").textContent = state.installed
+    ? "Press Launch Battle.net to play. Everything else is in Settings."
+    : "Press Set up Battle.net to install it. The launcher downloads the official installer from Blizzard.";
+}
+
 function showSession(s) {
   if (s) session = s;
+  renderHome();
   $("#launch").textContent = !state.installed ? "Set up Battle.net" : session.battlenet ? "Battle.net is running" : "Launch Battle.net";
   // Battle.net can keep running with no window (closed to the tray); this is the way to quit it.
   // Not while a game runs: closing Battle.net then could take the game down.
@@ -545,6 +449,10 @@ async function checkBattlenet() {
   } catch { /* offline: stay quiet */ }
 }
 
+// Sharing is saved only once it has been answered (the question in the bar, or the switch), so
+// saving another setting never answers it with a "no".
+let shareAnswered = false;
+
 async function loadConfig() {
   const c = await invoke("read_config");
   $("#cfg-reports-auto").checked = c.REPORTS_AUTO === "1";
@@ -555,7 +463,9 @@ async function loadConfig() {
   const envProton = !!c.BLIZZNUX_PROTON_SET;
   $("#cfg-lab-proton").disabled = envProton;
   $("#cfg-lab-proton-env").textContent = envProton ? "Set by BLIZZNUX_PROTON." : "";
-  refreshAccount();
+  shareAnswered = c.REPORTS_SHARE === "1" || c.REPORTS_SHARE === "0";
+  $("#cfg-share").checked = c.REPORTS_SHARE === "1";
+  if (!shareAnswered) askSharing();
   const off = document.querySelector(`input[name=offload][value="${c.OFFLOAD || "auto"}"]`) || document.querySelector('input[name=offload][value="auto"]');
   off.checked = true;
 }
@@ -572,46 +482,10 @@ async function saveProtonDir() {
 
 async function saveConfig() {
   try {
-    await invoke("write_config", { values: { OFFLOAD: document.querySelector("input[name=offload]:checked").value, REPORTS_AUTO: $("#cfg-reports-auto").checked ? "1" : "0", REPORTS_SHARE: $("#cfg-share").checked ? "1" : "0", BUG_AUTO: $("#cfg-bug-auto").checked ? "1" : "0", LAB_WOW64: $("#cfg-lab-wow64").checked ? "1" : "0", LAB_DIRECT_PROTON: $("#cfg-lab-direct").checked ? "1" : "0", LAB_BNET_FPS: $("#cfg-lab-fps").checked ? "1" : "0" } });
+    await invoke("write_config", { values: { OFFLOAD: document.querySelector("input[name=offload]:checked").value, REPORTS_AUTO: $("#cfg-reports-auto").checked ? "1" : "0", ...(shareAnswered ? { REPORTS_SHARE: $("#cfg-share").checked ? "1" : "0" } : {}), LAB_WOW64: $("#cfg-lab-wow64").checked ? "1" : "0", LAB_DIRECT_PROTON: $("#cfg-lab-direct").checked ? "1" : "0", LAB_BNET_FPS: $("#cfg-lab-fps").checked ? "1" : "0" } });
     $("#cfg-status").textContent = "Saved.";
   } catch (e) { $("#cfg-status").textContent = String(e); }
   setTimeout(() => { $("#cfg-status").textContent = ""; }, 3000);
-}
-
-// A forum page left open for hours goes quiet: its live connection drops on sleep or a network
-// change, or the site moves to a newer version under it. The page cannot be asked how it is doing
-// (another origin), so the launcher loads it fresh when the user comes back to a page that has
-// been left alone for a while or has slept since it loaded, never while they are using it.
-const STALE_AFTER_MS = 30 * 60 * 1000, SLEEP_TICK_MS = 60000, SLEEP_GAP_MS = 180000;
-let awaySince = 0, sleptSinceLoad = false, lastTick = Date.now();
-
-function goneAway() { if (!awaySince) awaySince = Date.now(); }
-
-function cameBack() {
-  const stale = sleptSinceLoad || (awaySince && Date.now() - awaySince >= STALE_AFTER_MS);
-  awaySince = 0;
-  if (!stale) return;
-  sleptSinceLoad = false;
-  showSite(FORUM);
-}
-
-function watchStaleness() {
-  // The window's own focus, not the page's: clicking into the forum moves focus between the two
-  // pages without the user going anywhere, and coming back by clicking the forum skips this page.
-  let focused = true;
-  window.__TAURI__.window.getCurrentWindow().onFocusChanged(({ payload }) => {
-    focused = payload;
-    if (focused) cameBack(); else goneAway();
-  });
-  // A timer that fires far too late means the machine was asleep in between.
-  setInterval(() => {
-    const now = Date.now();
-    if (now - lastTick > SLEEP_GAP_MS) {
-      sleptSinceLoad = true;
-      if (!focused) goneAway();
-    }
-    lastTick = now;
-  }, SLEEP_TICK_MS);
 }
 
 function initTitlebar() {
@@ -637,6 +511,8 @@ async function init() {
   $("#open-disclaimer").onclick = () => showPanel("disclaimer");
   $("#close").onclick = hidePanel;
   document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("#panel").classList.contains("hidden")) hidePanel(); });
+  $("#open-website").onclick = () => invoke("open_external", { url: WEBSITE }).catch((e) => status(String(e), true));
+  $("#open-source").onclick = () => invoke("open_external", { url: SOURCE }).catch((e) => status(String(e), true));
   document.querySelectorAll("a[data-url]").forEach((a) => { a.onclick = (e) => { e.preventDefault(); invoke("open_external", { url: a.dataset.url }); }; });
   $("#cfg-save").onclick = saveConfig;
   $("#dpi-apply").onclick = async () => {
@@ -649,7 +525,7 @@ async function init() {
     try { $("#diag").textContent = await invoke("doctor"); } catch (e) { $("#diag").textContent = String(e); }
   };
   $("#log").onclick = async () => { $("#diag").textContent = (await invoke("read_log")) || "(log is empty)"; };
-  $("#report-bug").onclick = () => openReport("bug", null, "Describe what went wrong. The last lines of the launcher log and your setup are attached; home paths are replaced with ~.");
+  $("#report-bug").onclick = () => openReport("bug", null, "Describe what went wrong. This opens a new issue on the BlizzNux source code site in your browser, with the text below filled in; you sign in there to post it, and you can edit it first. Nothing is sent from the launcher. Home paths are replaced with ~.");
   document.querySelectorAll(".outcome").forEach((b) => { b.onclick = async () => {
     document.querySelectorAll(".outcome").forEach((o) => o.classList.toggle("active", o === b));
     report.outcome = b.dataset.outcome;
@@ -676,9 +552,7 @@ async function init() {
     else status("Battle.net did not start within two minutes. Check the log in Settings.", true);
   });
   window.__TAURI__.event.listen("report-sent", (e) => { const p = e.payload || {}; status(`Shared ${p.kind === "launch" ? "launch" : "game"} report (${p.outcome})${p.lab ? " (Modified)" : ""}.`); });
-  $("#site").addEventListener("load", onSiteLoaded);
-  $("#cfg-bug-auto").addEventListener("change", saveConfig);
-  $("#cfg-share").addEventListener("change", saveConfig);
+  $("#cfg-share").addEventListener("change", () => { shareAnswered = true; $("#bar-notice").classList.add("hidden"); saveConfig(); });
   $("#cfg-lab-wow64").addEventListener("change", saveConfig);
   $("#cfg-lab-direct").addEventListener("change", saveConfig);
   $("#cfg-lab-fps").addEventListener("change", saveConfig);
@@ -702,7 +576,6 @@ async function init() {
       else if (Date.now() - started > 20 * 60 * 1000) { clearInterval(poll); $("#setup-status").textContent = "Still not installed. The log above shows what happened."; }
     }, 4000);
   };
-  watchStaleness();   // listeners on the window, so it is part of the wiring above
 
   // Reading the version and the config comes after the wiring and each in its own try/catch: a
   // failure costs a line in the bar, not the whole window.
@@ -722,17 +595,11 @@ async function init() {
   }
 
   try { showSession(await invoke("session_state")); } catch (e) { console.error(e); }
-  const st = await refreshState(true);
-  const acct = await refreshAccount();
-  // One navigation only: two loads racing before the session cookie exists leave the page with a
-  // CSRF token that does not match the stored session, and the first login attempt fails.
-  if (st.installed && !acct.linked) startLogin(); else { showSite(FORUM); checkLink("start"); }
+  await refreshState(true);
   if (version) checkUpdate(version);
   checkBattlenet();
-  if (acct.linked) sendHeld().then(showHeldElsewhere);
-  else invoke("waiting_reports").then((n) => { if (n) status(n === 1 ? "1 report is waiting for you to log in." : `${n} reports are waiting for you to log in.`); }).catch(() => {}).then(showHeldElsewhere);
+  sendHeld();
   setInterval(refreshAddonsButton, 60000);   // picks up a WoW install made after launch
-  setInterval(() => checkLink("timer"), LINK_CHECK_EVERY_MS);   // a link ended from another browser is noticed without a restart
 }
 
 init();

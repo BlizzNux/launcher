@@ -98,10 +98,11 @@ load_config() {
 
 save_config() {
 	mkdir -p "$CONFIG_DIR"
-	# The desktop app keeps its own keys (account, report settings) in the same file: carry them over.
+	# The desktop app keeps its own keys (report settings) in the same file: carry them over.
+	# Keys of the removed account link (USER_TOKEN and friends) are dropped here, so a stored token goes.
 	# A Proton build chosen with an earlier version is dropped: the launcher's own is the only one now.
 	local keep=""
-	[[ -f $CONFIG ]] && keep=$(grep -vE '^(PREFIX|PROTON|OFFLOAD|LAB_WOW64|LAB_PROTON_DIR|LAB_DIRECT_PROTON|BNET_CONTROLLER|LAB_BNET_FPS)=' "$CONFIG" || true)
+	[[ -f $CONFIG ]] && keep=$(grep -vE '^(PREFIX|PROTON|OFFLOAD|LAB_WOW64|LAB_PROTON_DIR|LAB_DIRECT_PROTON|BNET_CONTROLLER|LAB_BNET_FPS|USER_TOKEN|USERNAME|LAST_USERNAME|BUG_AUTO)=' "$CONFIG" || true)
 	{ printf 'PREFIX=%s\nOFFLOAD=%s\n' "$PREFIX" "$OFFLOAD"; [[ $LAB_WOW64 != 1 ]] || printf 'LAB_WOW64=1\n'; [[ -z $LAB_PROTON_DIR ]] || printf 'LAB_PROTON_DIR=%s\n' "$LAB_PROTON_DIR"; [[ $LAB_DIRECT_PROTON != 1 ]] || printf 'LAB_DIRECT_PROTON=1\n'; [[ $LAB_BNET_FPS != 1 ]] || printf 'LAB_BNET_FPS=1\n'; [[ -z $keep ]] || printf '%s\n' "$keep"; } > "$CONFIG"
 }
 

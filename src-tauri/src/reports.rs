@@ -1,218 +1,19 @@
-// Bug and run reports: collect a system profile, the Battle.net and game builds, let the
-// user see the report, and send it to blizznux.com. See REPORTING.md for the contract.
+// Compatibility reports: collect a system profile, the Battle.net and game builds, let the
+// user see the report, and send it, with no account, to the reports Worker. "Report a problem"
+// builds the same facts into a prefilled issue for the launcher's issue tracker instead. See
+// REPORTING.md for the contract.
 // GPL-3.0-or-later. Not affiliated with Blizzard Entertainment.
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 
 use crate::{current_prefix, home, load_config, save_config};
 
-// The reports Worker (BlizzNux/reports): no account, no login. The domain is a placeholder until it is decided.
+// The reports Worker (BlizzNux/reports): no account, no login.
 pub const DEFAULT_REPORT_URL: &str = "https://reports.blizznux.com/v1/reports";
-pub const DEFAULT_LINK_URL: &str = "https://blizznux.com/api/launcher/link";
-/// The page a launcher that is not logged in opens: the forum's front page. With the pairing cookie
-/// in place the site shows its login box there once, and it can be closed; nobody is made to log in.
-pub const LINK_PAGE: &str = "https://blizznux.com/";
-
-fn link_url() -> String {
-    std::env::var("BLIZZNUX_LINK_URL").unwrap_or_else(|_| DEFAULT_LINK_URL.to_string())
-}
-
-/// The pairing in progress (pair_secret never leaves the process).
-struct Pairing {
-    pair_id: String,
-    pair_secret: String,
-    started: Instant,
-}
-
-static PAIRING: std::sync::Mutex<Option<Pairing>> = std::sync::Mutex::new(None);
-
-fn http() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .user_agent(format!("BlizzNux/{}", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(20))
-        // The pairing API answers on blizznux.com itself; a redirect is not an answer.
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())
-}
-
-#[derive(serde::Serialize)]
-pub struct LinkStart {
-    url: String,
-    expires_in: u64,
-}
-
-/// Register a pairing with the site and return the login page URL to open.
-#[tauri::command]
-pub async fn link_start(app: AppHandle) -> Result<LinkStart, String> {
-    let resp = http()?
-        .post(format!("{}/start", link_url()))
-        .json(&serde_json::json!({ "install_id": install_id(), "launcher_version": env!("CARGO_PKG_VERSION"), "distro": os_release("PRETTY_NAME") }))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    let status = resp.status();
-    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
-    if !status.is_success() {
-        return Err(body["error"].as_str().unwrap_or("the site did not accept the pairing request").to_string());
-    }
-    let pair_id = body["pair_id"].as_str().unwrap_or("").to_string();
-    let pair_secret = body["pair_secret"].as_str().unwrap_or("").to_string();
-    if pair_id.is_empty() || pair_secret.len() < 16 {
-        return Err("the site returned an invalid pairing".into());
-    }
-    let expires_in = body["expires_in"].as_u64().unwrap_or(600);
-    // The page must not load before the cookie is in place: without it the site sees no pairing
-    // (or the previous one, whose login box was already shown) and stays quiet.
-    let stored = set_pair_cookie(&app, Some(pair_id.clone()))?;
-    let _ = tauri::async_runtime::spawn_blocking(move || stored.recv_timeout(Duration::from_secs(2))).await;
-    *PAIRING.lock().map_err(|e| e.to_string())? = Some(Pairing { pair_id, pair_secret, started: Instant::now() });
-    // The page gets no pairing parameter and no secret: it learns the pairing only from the
-    // cookie above, which exists only in this launcher's own cookie store.
-    let page = std::env::var("BLIZZNUX_LINK_PAGE").unwrap_or_else(|_| LINK_PAGE.to_string());
-    Ok(LinkStart { url: page, expires_in })
-}
-
-/// `__Host-`: only blizznux.com itself can hold this name (Secure, Path=/, no Domain), so no
-/// subdomain can plant a pairing in someone's browser (site issues 19 and 26).
-const PAIR_COOKIE: &str = "__Host-bz_pair";
-/// The name launchers up to this release used; removed whenever the pairing cookie changes, so an
-/// old one never lingers next to the new one.
-const LEGACY_PAIR_COOKIE: &str = "bz_pair";
-
-fn site_host() -> String {
-    std::env::var("BLIZZNUX_LINK_PAGE")
-        .ok()
-        .and_then(|p| p.parse::<url::Url>().ok())
-        .and_then(|u| u.host_str().map(String::from))
-        .unwrap_or_else(|| "blizznux.com".into())
-}
-
-/// Put the pairing id in the launcher's own cookie store for the site (host-only, Path=/, HttpOnly,
-/// Secure, SameSite=None so the embedded site sends it). Only this launcher can set it, so the site
-/// can trust it when a logged-in page asks to approve; a crafted link cannot plant it. The
-/// cookie store works on its own time: the receiver hears once the change has been made (or
-/// hangs up when it could not be).
-fn set_pair_cookie(app: &AppHandle, value: Option<String>) -> Result<std::sync::mpsc::Receiver<()>, String> {
-    let main = app.get_webview_window("main").ok_or("main window missing")?;
-    let host = site_host();
-    let (done, stored) = std::sync::mpsc::channel();
-    main.with_webview(move |platform| {
-        #[cfg(target_os = "linux")]
-        {
-            use webkit2gtk::{CookieManagerExt, WebContextExt, WebViewExt};
-            let Some(ctx) = platform.inner().context() else { return };
-            let Some(cm) = ctx.cookie_manager() else { return };
-            let (val, max_age) = match value { Some(v) => (v, 600), None => (String::new(), 0) };
-            let mut cookie = soup::Cookie::new(PAIR_COOKIE, &val, &host, "/", max_age);
-            cookie.set_secure(true);
-            cookie.set_http_only(true);
-            cookie.set_same_site_policy(soup::SameSitePolicy::None);
-            let mut legacy = soup::Cookie::new(LEGACY_PAIR_COOKIE, "", &host, "/", 0);
-            cm.delete_cookie(&mut legacy, None::<&webkit2gtk::gio::Cancellable>, |_| {});
-            if max_age == 0 {
-                cm.delete_cookie(&mut cookie, None::<&webkit2gtk::gio::Cancellable>, move |_| { let _ = done.send(()); });
-            } else {
-                cm.add_cookie(&mut cookie, None::<&webkit2gtk::gio::Cancellable>, move |_| { let _ = done.send(()); });
-            }
-        }
-    })
-    .map_err(|e| e.to_string())?;
-    Ok(stored)
-}
-
-#[derive(serde::Serialize)]
-pub struct LinkPoll {
-    status: String,
-    username: String,
-    /// Seconds to wait before asking again when `status` is "busy".
-    retry_after: u64,
-    /// The same account as before on this launcher, with its sharing choices still in place.
-    returning: bool,
-}
-
-fn poll_answer(status: &str, retry_after: u64) -> LinkPoll {
-    LinkPoll { status: status.into(), username: String::new(), retry_after, returning: false }
-}
-
-/// How long to wait when the site cannot answer a poll right now, or None when the answer is not
-/// one to wait out. "Too many requests" and server errors are waited out, for as long as the site
-/// asks (Retry-After, in seconds) or half a minute. Giving up for the session instead left every
-/// launcher behind one shared address unable to notice a login.
-fn busy_wait(code: u16, retry_after: Option<u64>) -> Option<u64> {
-    match code {
-        429 | 500..=599 => Some(retry_after.filter(|s| *s > 0).unwrap_or(30).min(600)),
-        _ => None,
-    }
-}
-
-/// Ask the site whether the user has finished logging in; stores the token when they have.
-#[tauri::command]
-pub async fn link_poll(app: AppHandle) -> Result<LinkPoll, String> {
-    let (pair_id, pair_secret, age) = {
-        let g = PAIRING.lock().map_err(|e| e.to_string())?;
-        let Some(p) = g.as_ref() else { return Ok(poll_answer("none", 0)) };
-        (p.pair_id.clone(), p.pair_secret.clone(), p.started.elapsed())
-    };
-    if age > Duration::from_secs(600) {
-        *PAIRING.lock().map_err(|e| e.to_string())? = None;
-        return Ok(poll_answer("expired", 0));
-    }
-    let sent = http()?
-        .post(format!("{}/poll", link_url()))
-        .json(&serde_json::json!({ "pair_id": pair_id, "pair_secret": pair_secret }))
-        .send()
-        .await;
-    let Ok(resp) = sent else { return Ok(poll_answer("busy", 30)) };   // site unreachable right now
-    let code = resp.status().as_u16();
-    let retry_after = resp.headers().get(reqwest::header::RETRY_AFTER).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
-    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
-    if let Some(wait) = busy_wait(code, retry_after) {
-        return Ok(poll_answer("busy", wait));
-    }
-    match code {
-        202 => Ok(poll_answer("pending", 0)),
-        201 | 200 => {
-            let token = body["token"].as_str().unwrap_or("").trim().to_string();
-            let username = body["username"].as_str().unwrap_or("").trim().to_string();
-            if token.len() < 16 || token.len() > 512 || !token.chars().all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c)) || username.is_empty() {
-                return Err("the site returned an invalid token".into());
-            }
-            let mut c = load_config();
-            // The link was ended from the site's side and the same person is back: nothing to ask again.
-            let returning = c.remove("LAST_USERNAME").map_or(false, |last| last == username) && c.contains_key("REPORTS_SHARE");
-            if !returning {
-                // Someone else, or a first login: nothing is shared until they have been asked.
-                c.insert("REPORTS_SHARE".into(), "0".into());
-                c.insert("BUG_AUTO".into(), "0".into());
-            }
-            c.insert("USER_TOKEN".into(), token);
-            c.insert("USERNAME".into(), username.clone());
-            save_config(&c)?;
-            *PAIRING.lock().map_err(|e| e.to_string())? = None;
-            let _ = set_pair_cookie(&app, None);
-            Ok(LinkPoll { status: "linked".into(), username, retry_after: 0, returning })
-        }
-        410 => {
-            *PAIRING.lock().map_err(|e| e.to_string())? = None;
-            Ok(poll_answer("expired", 0))
-        }
-        _ => Err(body["error"].as_str().map(String::from).unwrap_or_else(|| format!("HTTP {code}"))),
-    }
-}
-
-#[tauri::command]
-pub fn link_cancel(app: AppHandle) {
-    if let Ok(mut g) = PAIRING.lock() {
-        *g = None;
-    }
-    let _ = set_pair_cookie(&app, None);
-}
-
 pub fn report_url() -> String {
     std::env::var("BLIZZNUX_REPORT_URL").unwrap_or_else(|_| DEFAULT_REPORT_URL.to_string())
 }
@@ -795,120 +596,6 @@ fn install_id() -> String {
     id
 }
 
-#[derive(serde::Serialize)]
-pub struct AccountStatus {
-    linked: bool,
-    username: String,
-    sharing: bool,
-    bug_auto: bool,
-}
-
-#[tauri::command]
-pub fn account_status() -> AccountStatus {
-    let c = load_config();
-    AccountStatus {
-        linked: c.get("USER_TOKEN").map_or(false, |t| !t.is_empty()),
-        username: c.get("USERNAME").cloned().unwrap_or_default(),
-        sharing: c.get("REPORTS_SHARE").map_or(false, |v| v == "1"),
-        bug_auto: c.get("BUG_AUTO").map_or(false, |v| v == "1"),
-    }
-}
-
-/// Automatic bug report for a failed launch, when the user opted in.
-pub fn auto_bug_report(app: &AppHandle, comment: String) {
-    let s = account_status();
-    if !(s.linked && s.bug_auto) {
-        return;
-    }
-    let h = app.clone();
-    tauri::async_runtime::spawn(async move {
-        if let Ok(body) = report_body("bug".into(), None, None, Some(comment)) {
-            match send_report(body).await {
-                Ok(url) => { let _ = h.emit("report-sent", serde_json::json!({ "kind": "bug", "outcome": "sent", "url": url })); }
-                Err(e) => eprintln!("[report] bug not sent: {e}"),
-            }
-        }
-    });
-}
-
-/// What the site's answer to a link check means. Only a clear "no" ends the link; a site that is
-/// down, busy or does not know the question yet leaves it alone.
-fn check_outcome(code: u16) -> &'static str {
-    match code {
-        200 => "linked",
-        401 => "revoked",
-        _ => "unknown",
-    }
-}
-
-#[derive(serde::Serialize)]
-pub struct LinkCheck {
-    status: String,
-    username: String,
-}
-
-/// Ask the site whether the stored link still stands, so the launcher never shows a login it no
-/// longer has. When the site has ended it (revoked on the profile, or logged out in the embedded
-/// view), the token is forgotten here too. The sharing choices stay, so logging in again brings
-/// everything back without a question.
-#[tauri::command]
-pub async fn link_check() -> Result<LinkCheck, String> {
-    let c = load_config();
-    let token = c.get("USER_TOKEN").cloned().unwrap_or_default();
-    let username = c.get("USERNAME").cloned().unwrap_or_default();
-    if token.is_empty() {
-        return Ok(LinkCheck { status: "unlinked".into(), username: String::new() });
-    }
-    let sent = http()?
-        .post(format!("{}/check", link_url()))
-        .json(&serde_json::json!({ "install_id": install_id(), "user_token": token }))
-        .send()
-        .await;
-    let Ok(resp) = sent else { return Ok(LinkCheck { status: "unknown".into(), username }) };
-    let status = check_outcome(resp.status().as_u16());
-    if status == "revoked" {
-        forget_link()?;
-        return Ok(LinkCheck { status: status.into(), username: String::new() });
-    }
-    Ok(LinkCheck { status: status.into(), username })
-}
-
-/// Drop a link the site has ended. The sharing choices stay, so logging in again brings
-/// everything back without a question.
-fn forget_link() -> Result<(), String> {
-    let mut c = load_config();
-    if let Some(u) = c.remove("USERNAME") {
-        c.insert("LAST_USERNAME".into(), u);
-    }
-    c.remove("USER_TOKEN");
-    save_config(&c)
-}
-
-/// The account linked now, and the one whose link was forgotten before it.
-fn linked_accounts() -> (Option<String>, Option<String>) {
-    let c = load_config();
-    (account_in(&c), last_account_in(&c))
-}
-
-/// `LAST_USERNAME` is written only when a link is forgotten, so an empty one means no other
-/// account was linked here before.
-fn last_account_in(config: &BTreeMap<String, String>) -> Option<String> {
-    config.get("LAST_USERNAME").map(|n| n.trim()).filter(|n| !n.is_empty()).map(String::from)
-}
-
-/// A link this launcher made always stores the name with the token. A token without one (an
-/// edited config, or a link from before names were kept) reads as no account: saved reports then
-/// wait rather than go out under a name nobody can check.
-fn account_in(config: &BTreeMap<String, String>) -> Option<String> {
-    let linked = config.get("USER_TOKEN").map_or(false, |t| !t.is_empty());
-    let name = config.get("USERNAME").map(|n| n.trim()).unwrap_or_default();
-    if linked && !name.is_empty() {
-        Some(name.to_string())
-    } else {
-        None
-    }
-}
-
 /// Reports about something that went wrong. They carry the end of the launcher log.
 fn is_problem(kind: &str, outcome: Option<&str>) -> bool {
     match kind {
@@ -919,10 +606,10 @@ fn is_problem(kind: &str, outcome: Option<&str>) -> bool {
     }
 }
 
-/// True when the user linked an account and opted into community reports.
+/// True when the user opted into sharing compatibility reports (Settings, or the question asked
+/// once). No account is involved: a report carries only the install's random id.
 fn sharing_enabled() -> bool {
-    let s = account_status();
-    s.linked && s.sharing
+    load_config().get("REPORTS_SHARE").is_some_and(|v| v == "1")
 }
 
 fn scrub(text: &str) -> String {
@@ -1244,6 +931,118 @@ pub fn report_body(kind: String, game: Option<String>, outcome: Option<String>, 
     build(kind, game, outcome, comment).map_err(BuildError::text)
 }
 
+/// Where "Report a problem" files an issue: the launcher's repository on the Link Robins Forge.
+pub const ISSUE_NEW_URL: &str = "https://linkrobins.com/BlizzNux/launcher/issues/new";
+
+/// The longest address the issue page is asked to open. Browsers and the Forge's proxy cope with
+/// about 8 KB; this leaves room for what the proxy adds.
+const ISSUE_URL_MAX: usize = 6500;
+
+/// A problem report as an issue: what the user sees before anything opens, and the address that
+/// opens it with the same title and text filled in.
+#[derive(serde::Serialize, Debug, PartialEq)]
+pub struct IssueDraft {
+    pub title: String,
+    /// The issue's text as it will be filed (what the preview shows).
+    pub text: String,
+    /// The new-issue address with `title` and `body` filled in.
+    pub url: String,
+    /// Text the user has to paste into the issue because it did not fit in the address: the log,
+    /// or, when even that is not enough, the whole text.
+    pub clipboard: Option<String>,
+    /// What `clipboard` holds, for the line that tells the user it was copied.
+    pub clipboard_what: String,
+}
+
+fn issue_title(report: &serde_json::Value) -> String {
+    let first = report["comment"].as_str().unwrap_or("").lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let first: String = first.chars().take(70).collect();
+    if first.is_empty() {
+        let distro = report["system"]["distro"].as_str().unwrap_or("").trim();
+        if distro.is_empty() { "Problem report".into() } else { format!("Problem report ({distro})") }
+    } else {
+        format!("Problem: {first}")
+    }
+}
+
+/// A block of text that cannot end its own code fence.
+fn fenced(text: &str) -> String {
+    format!("```\n{}\n```", text.replace("```", "``\u{200b}`"))
+}
+
+/// The issue's text. `log` is put in a collapsible block; `None` leaves the block out.
+fn issue_body(report: &serde_json::Value, log: Option<&str>) -> String {
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or("").trim().to_string();
+    let sys = &report["system"];
+    let mut out = String::new();
+    let comment = text(&report["comment"]);
+    out.push_str("## What went wrong\n\n");
+    out.push_str(if comment.is_empty() { "_(not described)_" } else { &comment });
+    out.push_str("\n\n## Setup\n\n");
+    let mut line = |label: &str, value: String| {
+        if !value.trim().is_empty() {
+            out.push_str(&format!("- {label}: {value}\n"));
+        }
+    };
+    line("Launcher", text(&report["launcher_version"]));
+    line("Distro", text(&sys["distro"]));
+    line("Kernel", text(&sys["kernel"]));
+    line("Desktop", [text(&sys["desktop"]), text(&sys["session"])].iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(", "));
+    let gpus: Vec<String> = sys["gpus"]
+        .as_array()
+        .map(|a| a.iter().map(|g| [text(&g["name"]), text(&g["driver"])].iter().filter(|p| !p.is_empty()).cloned().collect::<Vec<_>>().join(", driver ")).filter(|g| !g.is_empty()).collect())
+        .unwrap_or_default();
+    line("GPU", gpus.join("; "));
+    line("Proton", text(&sys["proton"]));
+    line("umu", text(&sys["umu"]));
+    line("Runtime", text(&sys["runtime"]));
+    line("Battle.net", text(&report["battlenet"]["version"]));
+    let lab: Vec<String> = report["lab"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+    line("Labs settings on", lab.join(", "));
+    if let Some(log) = log.map(str::trim).filter(|l| !l.is_empty()) {
+        out.push_str(&format!("\n<details>\n<summary>Launcher log</summary>\n\n{}\n\n</details>\n", fenced(log)));
+    }
+    out
+}
+
+fn issue_url(title: &str, body: &str) -> String {
+    let mut url = url::Url::parse(ISSUE_NEW_URL).expect("the issue address is valid");
+    url.query_pairs_mut().append_pair("title", title).append_pair("body", body);
+    url.into()
+}
+
+/// Turn a `bug` report body into an issue. The log rides in the address when it fits. When it
+/// does not, the address carries everything but the log, with a place to paste it, and the log is
+/// handed back to be copied to the clipboard; when even that does not fit, the whole text is.
+pub fn issue_draft(report: &serde_json::Value) -> IssueDraft {
+    let title = issue_title(report);
+    let log = report["log"].as_str().unwrap_or("").trim();
+    let full = issue_body(report, Some(log));
+    let url = issue_url(&title, &full);
+    if url.len() <= ISSUE_URL_MAX {
+        return IssueDraft { title, text: full, url, clipboard: None, clipboard_what: String::new() };
+    }
+    if !log.is_empty() {
+        let placeholder = "_The log was too long for the address. It was copied to your clipboard: paste it here._";
+        let lean = issue_body(report, None) + "\n<details>\n<summary>Launcher log</summary>\n\n" + placeholder + "\n\n</details>\n";
+        let url = issue_url(&title, &lean);
+        if url.len() <= ISSUE_URL_MAX {
+            return IssueDraft { title, text: full, url, clipboard: Some(log.to_string()), clipboard_what: "the launcher log".into() };
+        }
+    }
+    let url = issue_url(&title, "_The report was too long for the address. It was copied to your clipboard: paste it here._");
+    IssueDraft { title, text: full.clone(), url, clipboard: Some(full), clipboard_what: "the report".into() }
+}
+
+/// What "Report a problem" shows and opens: the issue, built from the same facts a report holds.
+/// Nothing is sent; the user files the issue in their browser, signed in to the Forge themselves.
+#[tauri::command]
+pub async fn problem_draft(comment: Option<String>) -> Result<IssueDraft, String> {
+    tauri::async_runtime::spawn_blocking(move || report_body("bug".into(), None, None, comment).map(|body| issue_draft(&body)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// What the machine itself contributes to a report body: the profile, the builds, the log and
 /// WoW's crash file. `live` fills it from the machine; a test stands in for it, so the fields a
 /// report carries (REPORTING.md) can be checked without a prefix, a log or a graphics card.
@@ -1374,13 +1173,11 @@ fn build_outcome(built: Result<serde_json::Value, BuildError>) -> BuildOutcome {
 /// What the user is told when the launcher cannot tell which build a report is about.
 const UNKNOWN_BUILD_NOT_SAVED: &str = "The game build could not be read, so this report was not saved. Try again after the game has started once.";
 
-/// Why a report was not delivered: the site refused this report, the site takes reports only
-/// from a logged-in launcher, the site could not take any right now (offline, rate limit,
-/// server trouble), which is worth another try later, or the report is too large for it even
-/// with its log cut down.
+/// Why a report was not delivered: the Worker refused this report, the Worker could not take
+/// any right now (offline, rate limit, server trouble), which is worth another try later, or
+/// the report is too large for it even with its log cut down.
 enum SendError {
     Refused(String),
-    LoginRequired(String),
     Unreachable(String),
     TooLarge(String),
 }
@@ -1388,12 +1185,10 @@ enum SendError {
 impl SendError {
     fn why(&self) -> &str {
         match self {
-            SendError::Refused(why) | SendError::LoginRequired(why) | SendError::Unreachable(why) | SendError::TooLarge(why) => why,
+            SendError::Refused(why) | SendError::Unreachable(why) | SendError::TooLarge(why) => why,
         }
     }
 }
-
-const LOGIN_NEEDED: &str = "Log in to BlizzNux to send reports.";
 
 #[tauri::command]
 pub async fn send_report(mut report: serde_json::Value) -> Result<String, String> {
@@ -1447,14 +1242,13 @@ async fn post_once(report: &serde_json::Value) -> Answer {
     Answer { result: answer(status, &resp.text().await.unwrap_or_default()), retry_after }
 }
 
-/// What the site's answer to a report means: delivered (with the thread, when there is one),
-/// log in first, try again later, refused, or too large to take at all.
+/// What the Worker's answer to a report means: delivered, try again later, refused, or too large
+/// to take at all.
 fn answer(status: u16, text: &str) -> Result<String, SendError> {
     let field = |name: &str| serde_json::from_str::<serde_json::Value>(text).ok().and_then(|v| v[name].as_str().map(String::from));
     match status {
         200..=299 => Ok(field("url").unwrap_or_default()),
         300..=399 => Err(SendError::Refused(format!("The site redirected this report (HTTP {status}), so it was not delivered."))),
-        401 => Err(SendError::LoginRequired(field("error").unwrap_or_else(|| LOGIN_NEEDED.into()))),
         413 => Err(SendError::TooLarge(field("error").unwrap_or_else(|| format!("The site cannot take a report this large (HTTP {status}).")))),
         429 => Err(SendError::Unreachable("The site is not taking more reports right now.".into())),
         500..=599 => Err(SendError::Unreachable(format!("The site had a problem (HTTP {status})."))),
@@ -1533,8 +1327,9 @@ async fn send_with_retry(report: &mut serde_json::Value) -> Result<String, SendE
     }
 }
 
-/// A report the user chose to send that has not reached the site yet: their answer, and the
-/// report as built at the time (without the account token) when it only has to be sent again.
+/// A report the user chose to send that has not reached the Worker yet: their answer, and the
+/// report as built at the time when it only has to be sent again. (Files an older launcher wrote
+/// may carry account fields; they are ignored.)
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Pending {
     kind: String,
@@ -1547,13 +1342,6 @@ struct Pending {
     report: Option<serde_json::Value>,
     /// The launcher version whose report the site refused; a later version builds it afresh.
     refused_by: Option<String>,
-    /// Kept until the launcher is logged in: the site takes reports only from a logged-in launcher.
-    #[serde(default)]
-    needs_login: bool,
-    /// The account the report was written for, by name (never the token): it goes out only while
-    /// that same account is linked again.
-    #[serde(default)]
-    account: Option<String>,
     /// The Labs settings that were on for the session, kept so a report sent later says so.
     #[serde(default)]
     lab: Vec<String>,
@@ -1585,18 +1373,19 @@ pub struct Submitted {
     pub url: String,
     /// Why the report was kept for later instead.
     pub reason: String,
-    /// Kept until the user logs in; it goes out as soon as they do.
-    pub needs_login: bool,
     /// Kept to be tried again on later starts (not when the site refused it).
     pub retry: bool,
 }
 
-/// Send a report the user asked for. Every report needs a logged-in launcher: without one the
-/// report is kept and goes out once the user logs in. One that cannot go out now for another
-/// reason (site unreachable or refusing) is kept in the outbox and tried again on later starts.
-/// One that cannot be built at all is not kept: the user is told why instead.
+/// Send a compatibility report the user asked for. One that cannot go out now (Worker unreachable
+/// or busy) is kept in the outbox and tried again on later starts. One that cannot be built at
+/// all is not kept: the user is told why instead. Problems are not sent here: they become an
+/// issue the user files (see `problem_draft`).
 #[tauri::command]
 pub async fn submit_report(kind: String, game: Option<String>, outcome: Option<String>, comment: Option<String>) -> Result<Submitted, String> {
+    if kind == "bug" {
+        return Err("Problems are reported as an issue on the launcher's issue tracker, not sent from here.".into());
+    }
     let mut pending = Pending {
         kind: kind.clone(),
         game: game.clone(),
@@ -1606,9 +1395,6 @@ pub async fn submit_report(kind: String, game: Option<String>, outcome: Option<S
         build: String::new(),
         report: None,
         refused_by: None,
-        needs_login: false,
-        // Reports need no account any more; kept for outbox files an older launcher wrote.
-        account: None,
         lab: Vec::new(),
     };
     let mut body = match build_outcome(build(kind, game, outcome, comment)) {
@@ -1617,15 +1403,14 @@ pub async fn submit_report(kind: String, game: Option<String>, outcome: Option<S
     };
     let sent = post_report(&mut body).await.result;
     let e = match sent {
-        Ok(url) => return Ok(Submitted { sent: true, url, reason: String::new(), needs_login: false, retry: false }),
+        Ok(url) => return Ok(Submitted { sent: true, url, reason: String::new(), retry: false }),
         Err(e) => e,
     };
     pending.lab = body["lab"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
     pending.build = body["game"]["version"].as_str().unwrap_or_default().to_string();
     let reason = match e {
-        // The reports Worker never asks for a login; an answer of 401 (an old address) is kept like an outage.
-        SendError::LoginRequired(why) | SendError::Unreachable(why) => {
-            pending.report = Some(without_token(body));
+        SendError::Unreachable(why) => {
+            pending.report = Some(body);
             why
         }
         // A refused answer waits for a launcher whose report the site takes; a refused
@@ -1639,68 +1424,25 @@ pub async fn submit_report(kind: String, game: Option<String>, outcome: Option<S
     };
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     save_pending(&outbox_dir().join(format!("{nanos}.json")), &pending)?;
-    Ok(Submitted { sent: false, url: String::new(), reason, needs_login: pending.needs_login, retry: pending.refused_by.is_none() })
+    Ok(Submitted { sent: false, url: String::new(), reason, retry: pending.refused_by.is_none() })
 }
 
-/// A report as kept on disk: the account token is added again when it is sent.
-fn without_token(mut body: serde_json::Value) -> serde_json::Value {
-    if let Some(fields) = body.as_object_mut() {
-        fields.remove("user_token");
-    }
-    body
-}
-
-/// What stays on disk for a report the site found too large: the body as it was posted, so a
-/// report cut down for the site is stored cut down, without the account token.
+/// What stays on disk for a report the Worker found too large: the body as it was posted, so a
+/// report cut down for it is stored cut down.
 fn keep_posted(pending: &mut Pending, body: serde_json::Value) {
-    pending.report = Some(without_token(body));
+    pending.report = Some(body);
 }
 
-/// What a start, or a fresh login, does with a saved report.
 #[derive(Debug, PartialEq)]
 enum Held {
     Expired,
     Wait,
-    /// Written for another account than the one linked now: kept, and never sent as this one.
-    OtherAccount,
     Send,
 }
 
-/// Two names are the same account whatever the case: the link keeps the name the site shows, and
-/// a site may spell it back differently.
-fn same_account(a: &str, b: &str) -> bool {
-    a.trim().to_lowercase() == b.trim().to_lowercase()
-}
-
-/// True when the report may go out as the account linked now: the one it was written for, or, for
-/// a file that names none, one this install has not replaced with someone else since.
-fn written_for(pending: &Pending, linked: &str, last: Option<&str>) -> bool {
-    match pending.account.as_deref() {
-        Some(account) => same_account(account, linked),
-        // Saved before the account was written down. It may only be sent while this install has
-        // not forgotten another account's link: with one, the report could be someone else's.
-        None => last.map_or(true, |last| same_account(last, linked)),
-    }
-}
-
-/// Every report needs a login, so nothing goes out while the launcher is logged out; a report
-/// the site refused waits for the next launcher version. A report also belongs to the account it
-/// was written for: with another account linked it stays put until that one is back.
-fn held(pending: &Pending, linked: Option<&str>, last: Option<&str>, now: u64) -> Held {
-    if now.saturating_sub(pending.saved_at) > PENDING_SECS {
-        Held::Expired
-    } else if linked.is_none() || pending.refused_by.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
-        Held::Wait
-    } else if linked.map_or(false, |linked| written_for(pending, linked, last)) {
-        Held::Send
-    } else {
-        Held::OtherAccount
-    }
-}
-
-/// What a start does with a saved report now that reports need no account: send it, unless it
-/// has expired or the site refused it for this launcher version.
-fn held_anonymous(pending: &Pending, now: u64) -> Held {
+/// What a start does with a saved report: send it, unless it has expired or the Worker refused
+/// it for this launcher version.
+fn held(pending: &Pending, now: u64) -> Held {
     if now.saturating_sub(pending.saved_at) > PENDING_SECS {
         Held::Expired
     } else if pending.refused_by.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
@@ -1727,21 +1469,6 @@ fn saved_reports() -> Vec<Pending> {
         .collect()
 }
 
-/// How many saved reports wait for the user to log in.
-#[tauri::command]
-pub fn waiting_reports() -> usize {
-    // Logged out on purpose: every report kept for a login counts here, whatever its account.
-    saved_reports().iter().filter(|p| p.needs_login && held(p, None, None, now_secs()) != Held::Expired).count()
-}
-
-/// How many saved reports belong to another account than the one linked now: they wait for that
-/// account to come back, or expire, and are never sent under the current one.
-#[tauri::command]
-pub fn other_account_reports() -> usize {
-    let (linked, last) = linked_accounts();
-    saved_reports().iter().filter(|p| held(p, linked.as_deref(), last.as_deref(), now_secs()) == Held::OtherAccount).count()
-}
-
 /// What a flush did: how many reports got through, and how many the site found too large. Those
 /// stay saved, and the user is told instead of them quietly never arriving.
 #[derive(serde::Serialize)]
@@ -1750,7 +1477,7 @@ pub struct Flushed {
     pub too_large: usize,
 }
 
-/// Try the outbox again (the UI asks once per start and once after a login); returns how many
+/// Try the outbox again (the UI asks once per start); returns how many
 /// reports got through, and how many the site found too large to take.
 #[tauri::command]
 pub async fn flush_reports() -> Flushed {
@@ -1759,9 +1486,9 @@ pub async fn flush_reports() -> Flushed {
     for path in outbox() {
         let discard = || { let _ = fs::remove_file(&path); };
         let Some(mut pending) = fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Pending>(&b).ok()) else { discard(); continue };
-        match held_anonymous(&pending, now_secs()) {
+        match held(&pending, now_secs()) {
             Held::Expired => { discard(); continue }
-            Held::Wait | Held::OtherAccount => continue,
+            Held::Wait => continue,
             Held::Send => {}
         }
         let mut body = match pending.report.clone() {
@@ -1796,12 +1523,6 @@ pub async fn flush_reports() -> Flushed {
                 sent += 1;
             }
             Err(SendError::Unreachable(_)) => break,
-            // The site has ended this link: keep the report for the next login and stop, the
-            // rest would get the same answer. No retry until then, so this never loops.
-            Err(SendError::LoginRequired(why)) => {
-                eprintln!("[report] saved {} report got a login answer, kept for the next start: {why}", pending.kind);
-                break;
-            }
             // Kept as it is, and the user is told: a report the site cannot take as it stands is
             // not thrown away. The body as posted (cut down, when it was) is what stays saved,
             // so the next start sends the trimmed one instead of the full one again.
@@ -1860,7 +1581,7 @@ fn mark_sent(kind: &str, stamp: &str) {
     let _ = save_config(&c);
 }
 
-/// Send a report in the background, only when the user linked an account and opted in.
+/// Send a report in the background, only when the user opted into sharing.
 fn auto_report(app: &AppHandle, kind: &str, game: Option<String>, outcome: &str, comment: String) {
     if !sharing_enabled() {
         return;
@@ -1936,9 +1657,6 @@ pub fn watch_launch(app: AppHandle, guard: LaunchGuard) {
         }
         let _ = app.emit("launch-result", serde_json::json!({ "ok": ok, "leftovers": leftovers }));
         auto_report(&app, "launch", None, if ok { "ok" } else { "failed" }, if ok { String::new() } else { "Battle.net did not start within two minutes".into() });
-        if !ok {
-            auto_bug_report(&app, "Battle.net did not start within two minutes".into());
-        }
     });
 }
 
@@ -2827,6 +2545,55 @@ mod tests {
     }
 
     #[test]
+    fn a_problem_becomes_a_prefilled_issue_with_the_log_folded_away() {
+        let body = assemble("bug", None, Some("Battle.net will not start\nsecond line"), machine()).unwrap();
+        let d = issue_draft(&body);
+        assert_eq!(d.title, "Problem: Battle.net will not start");
+        assert!(d.url.starts_with("https://linkrobins.com/BlizzNux/launcher/issues/new?title="), "{}", d.url);
+        assert!(d.clipboard.is_none());
+        for want in ["CachyOS Linux", "Radeon 780M", "mesa 26.2.4", "cachyos-11.0-20260703-slr", "2.53.4.17896", "<details>", "<summary>Launcher log</summary>", "ACCESS_VIOLATION"] {
+            assert!(d.text.contains(want), "{want} missing from {}", d.text);
+        }
+        // Nothing that identifies the install goes into a public issue.
+        assert!(!d.text.contains("0a4e1c52") && !d.url.contains("0a4e1c52"));
+        // What the user sees is what the address carries.
+        let (_, q): (Vec<_>, Vec<_>) = url::Url::parse(&d.url).unwrap().query_pairs().into_owned().partition(|(k, _)| k == "title");
+        assert_eq!(q[0].1, d.text);
+    }
+
+    #[test]
+    fn a_log_that_does_not_fit_in_the_address_goes_to_the_clipboard() {
+        let mut p = machine();
+        p.log = Some((0..400).map(|i| format!("wine: line {i} of a long log\n")).collect());
+        let body = assemble("bug", None, Some("it broke"), p).unwrap();
+        let d = issue_draft(&body);
+        assert!(d.url.len() <= ISSUE_URL_MAX, "{}", d.url.len());
+        assert!(d.clipboard.as_deref().is_some_and(|c| c.contains("line 399")));
+        assert_eq!(d.clipboard_what, "the launcher log");
+        assert!(d.text.contains("line 399"), "the preview still shows the whole log");
+        assert!(d.url.contains("clipboard"), "the issue says where the log is");
+    }
+
+    #[test]
+    fn a_comment_too_long_for_the_address_sends_the_whole_text_to_the_clipboard() {
+        let mut body = assemble("bug", None, Some("x"), machine()).unwrap();
+        body["comment"] = "problem ".repeat(1500).into();
+        let d = issue_draft(&body);
+        assert!(d.url.len() <= ISSUE_URL_MAX);
+        assert_eq!(d.clipboard_what, "the report");
+        assert_eq!(d.clipboard.as_deref(), Some(d.text.as_str()));
+    }
+
+    #[test]
+    fn a_log_cannot_close_its_own_code_fence() {
+        let mut p = machine();
+        p.log = Some("before\n```\nafter".into());
+        let d = issue_draft(&assemble("bug", None, None, p).unwrap());
+        assert_eq!(d.text.matches("```").count(), 2, "{}", d.text);
+        assert_eq!(d.title, "Problem report (CachyOS Linux)");
+    }
+
+    #[test]
     fn a_run_report_carries_the_log_and_crash_only_on_problems() {
         let run = |outcome| assemble("run", Some(outcome), Some(""), machine()).unwrap();
         for outcome in ["perfect", "ok"] {
@@ -2895,8 +2662,8 @@ mod tests {
     fn the_sites_answer_to_a_report_is_read_by_its_status() {
         assert!(matches!(answer(201, r#"{"url":"https://blizznux.com/d/1"}"#), Ok(u) if u == "https://blizznux.com/d/1"));
         assert!(matches!(answer(202, r#"{"status":"not tracked"}"#), Ok(u) if u.is_empty()));
-        assert!(matches!(answer(401, r#"{"error":"Log in to BlizzNux to send reports","code":"login_required"}"#), Err(SendError::LoginRequired(w)) if w == "Log in to BlizzNux to send reports"));
-        assert!(matches!(answer(401, ""), Err(SendError::LoginRequired(w)) if w == LOGIN_NEEDED));
+        // The Worker asks for no login: a 401 is a plain refusal.
+        assert!(matches!(answer(401, ""), Err(SendError::Refused(_))));
         assert!(matches!(answer(400, r#"{"error":"bad body"}"#), Err(SendError::Refused(w)) if w.contains("bad body") && w.contains("did not accept")));
         assert!(matches!(answer(429, ""), Err(SendError::Unreachable(_))));
         assert!(matches!(answer(503, ""), Err(SendError::Unreachable(_))));
@@ -2945,14 +2712,13 @@ mod tests {
     }
 
     #[test]
-    fn a_report_kept_as_too_large_is_stored_trimmed_and_without_the_token() {
+    fn a_report_kept_as_too_large_is_stored_trimmed() {
         let log: String = (0..200).map(|i| format!("line {i}\n")).collect();
-        let mut body = serde_json::json!({ "type": "bug", "user_token": "secret", "crash": "Exception: ACCESS_VIOLATION", "log": log });
+        let mut body = serde_json::json!({ "type": "bug", "crash": "Exception: ACCESS_VIOLATION", "log": log });
         assert!(trim_large(&mut body));
-        let mut pending = saved(1, None, false, Some("karl"));
+        let mut pending = saved(1, None);
         keep_posted(&mut pending, body);
         let stored = pending.report.expect("the posted body is what stays saved");
-        assert!(stored.get("user_token").is_none(), "the token never goes to disk");
         assert!(stored.get("crash").is_none());
         assert_eq!(stored["log"].as_str().unwrap().lines().count(), TRIM_LOG_LINES);
         assert!(stored["log"].as_str().unwrap().ends_with("line 199"), "the newest lines are kept");
@@ -2983,7 +2749,7 @@ mod tests {
         assert_eq!(retry_delay(3, Some(1)), None);
     }
 
-    fn saved(saved_at: u64, refused_by: Option<&str>, needs_login: bool, account: Option<&str>) -> Pending {
+    fn saved(saved_at: u64, refused_by: Option<&str>) -> Pending {
         Pending {
             kind: "run".into(),
             game: Some("WoW".into()),
@@ -2993,144 +2759,41 @@ mod tests {
             build: String::new(),
             report: None,
             refused_by: refused_by.map(String::from),
-            needs_login,
-            account: account.map(String::from),
             lab: Vec::new(),
         }
     }
 
     #[test]
-    fn a_saved_report_is_sent_without_any_account_unless_expired_or_refused() {
+    fn a_saved_report_is_sent_unless_expired_or_refused() {
         let now = 1_000_000;
-        assert_eq!(held_anonymous(&saved(now, None, true, Some("alice")), now), Held::Send);
-        assert_eq!(held_anonymous(&saved(now, None, false, None), now), Held::Send);
-        assert_eq!(held_anonymous(&saved(now, Some(env!("CARGO_PKG_VERSION")), false, None), now), Held::Wait);
-        assert_eq!(held_anonymous(&saved(now, Some("0.0.1"), false, None), now), Held::Send);
-        assert_eq!(held_anonymous(&saved(now - PENDING_SECS - 1, None, false, None), now), Held::Expired);
+        assert_eq!(held(&saved(now, None), now), Held::Send);
+        // A report the Worker refused waits for the next launcher version.
+        assert_eq!(held(&saved(now, Some(env!("CARGO_PKG_VERSION"))), now), Held::Wait);
+        assert_eq!(held(&saved(now, Some("0.0.1")), now), Held::Send);
+        // A week later it is gone.
+        assert_eq!(held(&saved(now - PENDING_SECS - 1, None), now), Held::Expired);
     }
 
     #[test]
-    fn a_saved_report_waits_for_a_login_and_is_never_retried_in_a_loop() {
-        let now = 10 * PENDING_SECS;
-        // Logged out: everything waits, nothing is sent and nothing is marked refused.
-        assert_eq!(held(&saved(now, None, true, Some("alice")), None, None, now), Held::Wait);
-        assert_eq!(held(&saved(now, None, false, Some("alice")), None, None, now), Held::Wait);
-        // Once logged in as that account it goes out.
-        assert_eq!(held(&saved(now, None, true, Some("alice")), Some("alice"), None, now), Held::Send);
-        // A report the site refused waits for the next launcher version.
-        assert_eq!(held(&saved(now, Some(env!("CARGO_PKG_VERSION")), false, Some("alice")), Some("alice"), None, now), Held::Wait);
-        assert_eq!(held(&saved(now, Some("0.0.1"), false, Some("alice")), Some("alice"), None, now), Held::Send);
-        // A week later it is gone, logged in or not.
-        assert_eq!(held(&saved(now - PENDING_SECS - 1, None, true, Some("alice")), None, None, now), Held::Expired);
-        assert_eq!(held(&saved(now - PENDING_SECS - 1, None, true, Some("alice")), Some("alice"), None, now), Held::Expired);
-    }
-
-    #[test]
-    fn a_saved_report_goes_out_only_for_the_account_it_was_written_for() {
-        let now = 10 * PENDING_SECS;
-        let report = saved(now, None, false, Some("alice"));
-        // The same account linked again, whatever the case of the name: it is sent.
-        assert_eq!(held(&report, Some("alice"), None, now), Held::Send);
-        assert_eq!(held(&report, Some("Alice"), None, now), Held::Send);
-        // Another account: kept as it is, so it is never sent as, or attributed to, that one.
-        assert_eq!(held(&report, Some("bob"), None, now), Held::OtherAccount);
-        // Names are compared whole: no partial match.
-        for other in ["alice2", "alic", "bob"] {
-            assert_eq!(held(&report, Some(other), None, now), Held::OtherAccount);
-        }
-        // It still expires a week after it was written, whichever account is linked by then.
-        let old = saved(now - PENDING_SECS - 1, None, false, Some("alice"));
-        assert_eq!(held(&old, Some("bob"), None, now), Held::Expired);
-    }
-
-    #[test]
-    fn a_report_saved_before_accounts_were_written_down_goes_out_unless_another_link_was_forgotten() {
-        let old = r#"{"kind":"run","game":"WoW","outcome":"perfect","comment":null,"saved_at":10,"build":"","report":null,"refused_by":null}"#;
+    fn a_saved_report_from_an_account_era_launcher_still_reads_and_is_sent() {
+        // Outbox files written before reports needed no account carry account fields; they are ignored.
+        let old = r#"{"kind":"run","game":"WoW","outcome":"perfect","comment":null,"saved_at":10,"build":"","report":null,"refused_by":null,"needs_login":true,"account":"alice"}"#;
         let p: Pending = serde_json::from_str(old).unwrap();
-        assert_eq!(p.account, None);
-        // No link was ever forgotten here: it goes out under the account linked, as it always did.
-        assert_eq!(held(&p, Some("alice"), None, 10), Held::Send);
-        assert_eq!(held(&p, Some("bob"), None, 10), Held::Send);
-        // A link was forgotten and the same person is back: still theirs to send, whatever the case.
-        assert_eq!(held(&p, Some("alice"), Some("alice"), 10), Held::Send);
-        assert_eq!(held(&p, Some("Alice"), Some("ALICE"), 10), Held::Send);
-        // Another account linked since: the report may be the forgotten one's, so it stays.
-        assert_eq!(held(&p, Some("bob"), Some("alice"), 10), Held::OtherAccount);
-        // Logged out it waits, whichever account came before.
-        assert_eq!(held(&p, None, Some("alice"), 10), Held::Wait);
+        assert_eq!(held(&p, 10), Held::Send);
     }
 
     #[test]
-    fn only_a_stored_link_with_a_name_is_an_account() {
-        let mut c = BTreeMap::new();
-        assert_eq!(account_in(&c), None);
-        c.insert("USERNAME".into(), "alice".into());   // a name without a link is not a login
-        assert_eq!(account_in(&c), None);
-        c.insert("USER_TOKEN".into(), "token".into());
-        assert_eq!(account_in(&c), Some("alice".into()));
-        c.insert("USERNAME".into(), " alice ".into());   // the name the site gave, without space
-        assert_eq!(account_in(&c), Some("alice".into()));
-        c.insert("USER_TOKEN".into(), String::new());    // logged out: nothing to attribute
-        assert_eq!(account_in(&c), None);
-        c.insert("USER_TOKEN".into(), "token".into());
-        c.remove("USERNAME");                            // a token alone names nobody
-        assert_eq!(account_in(&c), None);
-    }
-
-    #[test]
-    fn a_forgotten_link_names_the_account_it_was_forgotten_for() {
-        let mut c = BTreeMap::new();
-        assert_eq!(last_account_in(&c), None);            // nothing was forgotten on this install
-        c.insert("LAST_USERNAME".into(), "  ".into());
-        assert_eq!(last_account_in(&c), None);            // a blank name is no name
-        c.insert("LAST_USERNAME".into(), " alice ".into());
-        assert_eq!(last_account_in(&c), Some("alice".into()));
-    }
-
-    #[test]
-    fn a_saved_report_file_names_the_account_and_carries_no_token() {
+    fn a_saved_report_file_carries_no_account_and_no_token() {
         let dir = std::env::temp_dir().join(format!("blizznux-outbox-test-{}", std::process::id()));
         let path = dir.join("1.json");
-        let mut p = saved(10, None, false, Some("alice"));
+        let mut p = saved(10, None);
         p.report = Some(serde_json::json!({ "schema": 1, "type": "run" }));
         save_pending(&path, &p).unwrap();
         let text = fs::read_to_string(&path).unwrap();
         let _ = fs::remove_dir_all(&dir);
-        assert!(text.contains("\"account\": \"alice\""), "{text}");
-        assert!(!text.contains("user_token"), "{text}");
-        // It reads back as the same report, and stays put under another account.
+        assert!(!text.contains("account") && !text.contains("user_token"), "{text}");
         let back: Pending = serde_json::from_str(&text).unwrap();
-        assert_eq!(back.account.as_deref(), Some("alice"));
-        assert_eq!(held(&back, Some("bob"), None, 10), Held::OtherAccount);
-        assert_eq!(held(&back, Some("ALICE"), None, 10), Held::Send);
-    }
-
-    #[test]
-    fn a_report_saved_by_an_older_launcher_reads_as_not_waiting_for_a_login() {
-        let old = r#"{"kind":"run","game":"WoW","outcome":"perfect","comment":null,"saved_at":1,"build":"","report":null,"refused_by":null}"#;
-        let p: Pending = serde_json::from_str(old).unwrap();
-        assert!(!p.needs_login);
-    }
-
-    #[test]
-    fn only_a_clear_no_ends_the_link() {
-        assert_eq!(check_outcome(200), "linked");
-        assert_eq!(check_outcome(401), "revoked");
-        for other in [404, 429, 500, 503] {
-            assert_eq!(check_outcome(other), "unknown");
-        }
-    }
-
-    #[test]
-    fn a_busy_site_is_waited_out() {
-        assert_eq!(busy_wait(429, Some(12)), Some(12));
-        assert_eq!(busy_wait(429, None), Some(30));
-        assert_eq!(busy_wait(429, Some(0)), Some(30));
-        assert_eq!(busy_wait(429, Some(86_400)), Some(600));
-        assert_eq!(busy_wait(503, None), Some(30));
-        for answered in [200, 201, 202, 404, 410] {
-            assert_eq!(busy_wait(answered, Some(5)), None);
-        }
+        assert_eq!(held(&back, 10), Held::Send);
     }
 
     #[test]
